@@ -10,11 +10,15 @@ import abc
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Any, Callable
 
 from bleak import BleakClient
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection as bleak_establish
+from habluetooth.usage import HaBleakClientWithServiceCache
 
 from homeassistant.components.bluetooth import (
     HaScanner,
@@ -22,6 +26,11 @@ from homeassistant.components.bluetooth import (
     async_scanner_by_source,
     async_scanner_devices_by_address,
 )
+
+try:
+    from homeassistant.components.bluetooth import async_current_scanners
+except ImportError:  # pragma: no cover — older cores + the pinned CI
+    async_current_scanners = None
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
@@ -29,8 +38,14 @@ from homeassistant.helpers.event import async_track_time_interval
 from packaging.version import Version
 
 from .connection_paths import ConnectionPathPolicy
-from .const import BRIDGE_PIPELINED_READS_VERSION, CHAR_SERVICE_MAP
-from .exceptions import TransportError
+from .const import (
+    BRIDGE_FIELD_IDENTITY_ADDRESS,
+    BRIDGE_FIELD_PEER_IDENTITY,
+    BRIDGE_PIPELINED_READS_VERSION,
+    CHAR_SERVICE_MAP,
+    BLUETOOTH_ADAPTER_AUTO,
+)
+from .exceptions import ProxyEncryptionError, TransportError
 
 _LOGGER = logging.getLogger(__name__)
 _RAW_LOGGER = logging.getLogger(__name__ + ".raw")
@@ -175,6 +190,7 @@ def describe_available_paths(
             )
             paths.append({
                 "name": name,
+                "source": getattr(scanner, "source", None),
                 "rssi": rssi,
                 "is_local": isinstance(scanner, HaScanner),
             })
@@ -185,6 +201,231 @@ def describe_available_paths(
         reverse=True,
     )
     return paths
+
+
+def register_advertisements(
+    address: str, source: str | None, cb: Callable[[Any], None]
+) -> Callable[[], None]:
+    """Call ``cb`` for every packet of ``address`` received via ``source``.
+
+    ``source`` None: via any scanner.
+
+    Returns the cancel callable. Uses habluetooth's per-address callback,
+    which fires for every packet and every scanner — local adapters
+    included, which keep no per-device timestamps of their own, and
+    packets the manager discards in favour of a stronger scanner. Raises
+    LookupError when this core has no such callback.
+    """
+    try:
+        from habluetooth import get_manager
+
+        register = get_manager().async_register_advertisement_callback
+    except Exception as err:  # noqa: BLE001 — older habluetooth
+        raise LookupError(str(err) or type(err).__name__) from err
+    wanted = source.upper() if source else None
+
+    def _on_advertisement(service_info) -> None:
+        if wanted is None or str(getattr(service_info, "source", "")).upper() == wanted:
+            cb(service_info)
+
+    return register(_on_advertisement, address.upper())
+
+
+def watch_advertisements(
+    address: str, source: str | None
+) -> tuple[asyncio.Event, Callable[[], None]]:
+    """Set an event on the next advertisement of ``address`` via ``source``.
+
+    Returns (event, cancel). Raises LookupError like
+    ``register_advertisements``; callers then go ahead without waiting.
+    """
+    event = asyncio.Event()
+    return event, register_advertisements(
+        address, source, lambda _service_info: event.set()
+    )
+
+
+def scanner_rssi(hass: HomeAssistant, address: str, source: str) -> int | None:
+    """RSSI at which scanner ``source`` receives ``address`` now, if at all."""
+    for path in describe_available_paths(hass, address):
+        if str(path["source"] or "").upper() == source.upper():
+            rssi = path["rssi"]
+            return rssi if isinstance(rssi, int) else None
+    return None
+
+
+def describe_connectable_scanners(
+    hass: HomeAssistant, address: str
+) -> list[dict[str, object]]:
+    """Every connectable scanner, for picking a fixed one.
+
+    The brush sleeps most of the time, so a list of only the scanners
+    hearing it right now would usually be empty. Scanners that do hear it
+    come first, strongest first, with their RSSI; the rest follow by name
+    with ``rssi`` None. Each entry: ``{"name", "source", "rssi",
+    "is_local"}``.
+    """
+    heard = {
+        p["source"]: p["rssi"]
+        for p in describe_available_paths(hass, address)
+        if p["source"]
+    }
+    if async_current_scanners is None:
+        # Cores without the scanner list: offer what hears the brush now.
+        return [
+            p for p in describe_available_paths(hass, address) if p["source"]
+        ]
+    scanners: list[dict[str, object]] = []
+    try:
+        for scanner in async_current_scanners(hass):
+            source = getattr(scanner, "source", None)
+            if not source or not getattr(scanner, "connectable", False):
+                continue
+            scanners.append({
+                "name": getattr(scanner, "name", None) or source,
+                "source": source,
+                "rssi": heard.get(source),
+                "is_local": isinstance(scanner, HaScanner),
+            })
+    except Exception:  # noqa: BLE001 — options list only, never break the flow
+        return []
+    scanners.sort(
+        key=lambda s: (
+            s["rssi"] is None,
+            -s["rssi"] if isinstance(s["rssi"], int) else 0,
+            str(s["name"]).lower(),
+        )
+    )
+    return scanners
+
+
+def _scanner_device_label(item) -> str:
+    """Return 'scanner (rssi dBm)' for a debug line, never raising."""
+    scanner = getattr(item, "scanner", None)
+    name = getattr(scanner, "name", None) or getattr(scanner, "source", "?")
+    rssi = getattr(getattr(item, "advertisement", None), "rssi", None)
+    return f"{name} ({rssi} dBm)"
+
+
+def _is_invalid_rssi(item) -> bool:
+    """True for the -127 sentinel BlueZ leaves after invalidating RSSI."""
+    rssi = getattr(getattr(item, "advertisement", None), "rssi", None)
+    return isinstance(rssi, int) and rssi <= -127
+
+
+class _FixedScannerHaBleakClient(HaBleakClientWithServiceCache):
+    """HA BLE client that connects only through one fixed scanner.
+
+    Subclasses set ``_fixed_source``. When that scanner does not receive
+    the brush or has no free slot, the connect fails — the message names
+    the adapters that do receive it, so the log says why.
+    """
+
+    _fixed_source: str = ""
+
+    def _async_get_best_available_backend_and_device(self, manager):
+        """Return the fixed scanner's backend or raise BleakError.
+
+        These are private habluetooth hooks; if they change, the normal
+        selector runs with a warning rather than the brush going dark.
+        """
+        try:
+            address = self._HaBleakClientWrapper__address  # noqa: SLF001
+            backend_for_device = getattr(
+                self, "_async_get_backend_for_ble_device"
+            )
+            all_devices = manager.async_scanner_devices_by_address(address, True)
+            fixed = next(
+                (
+                    item for item in all_devices
+                    if getattr(item.scanner, "source", None) == self._fixed_source
+                    # A -127 entry is a BlueZ RSSI-invalidation leftover,
+                    # not a packet: the adapter does not receive the brush.
+                    and not _is_invalid_rssi(item)
+                ),
+                None,
+            )
+            others = ", ".join(
+                _scanner_device_label(item)
+                for item in all_devices
+                if item is not fixed and not _is_invalid_rssi(item)
+            ) or "none"
+            if fixed is not None:
+                backend = backend_for_device(
+                    manager, fixed.scanner, fixed.ble_device
+                )
+                if backend is not None:
+                    _LOGGER.debug(
+                        "%s: connecting through fixed adapter %s; "
+                        "other paths: %s",
+                        address, _scanner_device_label(fixed), others,
+                    )
+                    return backend
+                raise BleakError(
+                    f"Bluetooth adapter {_scanner_device_label(fixed)} has no "
+                    f"free connection slot for {address}"
+                )
+            lookup = getattr(manager, "async_scanner_by_source", None)
+            fixed_scanner = lookup(self._fixed_source) if lookup else None
+            raise BleakError(
+                f"Bluetooth adapter "
+                f"{getattr(fixed_scanner, 'name', None) or self._fixed_source}"
+                f" does not receive "
+                f"{address}; received by: {others}"
+            )
+        except (AttributeError, TypeError):
+            _LOGGER.warning(
+                "habluetooth private backend-selection API changed; "
+                "ignoring the fixed Bluetooth adapter",
+                exc_info=True,
+            )
+        return super()._async_get_best_available_backend_and_device(manager)
+
+
+_FIXED_CLIENT_CLASSES: dict[str, type] = {}
+
+
+def fixed_scanner_client_class(source: str | None) -> type:
+    """Client class for ``establish_connection`` bound to a fixed scanner.
+
+    ``None``/"auto" (or a habluetooth without the hooks) returns the plain
+    ``BleakClient``, i.e. exactly the behaviour without the option. One
+    subclass per source is cached so repeated connects reuse it.
+    """
+    if not source or source == BLUETOOTH_ADAPTER_AUTO:
+        return BleakClient
+    required_hooks = (
+        "_async_get_best_available_backend_and_device",
+        "_async_get_backend_for_ble_device",
+    )
+    if not all(
+        hasattr(HaBleakClientWithServiceCache, hook) for hook in required_hooks
+    ):
+        return BleakClient
+    cls = _FIXED_CLIENT_CLASSES.get(source)
+    if cls is None:
+        cls = type(
+            "FixedScannerHaBleakClient",
+            (_FixedScannerHaBleakClient,),
+            {"_fixed_source": source},
+        )
+        _FIXED_CLIENT_CLASSES[source] = cls
+    return cls
+
+
+def local_adapter_source(client: BleakClient) -> str | None:
+    """MAC of the local adapter that carries ``client``, or None.
+
+    None for a proxy-carried connection or when habluetooth does not say
+    which scanner connected. The adapter MAC is what BlueZ keys a bond
+    on (via the adapter object) and what the Bluetooth adapter option
+    stores.
+    """
+    if not is_local_bluez_connection(client):
+        return None
+    scanner = getattr(client, "_connected_scanner", None)
+    source = getattr(scanner, "source", None)
+    return str(source) if source else None
 
 
 def is_local_bluez_connection(client: BleakClient) -> bool:
@@ -244,6 +485,30 @@ def slot_changed_at(
     """When this slot last changed, or 0.0 if we never touched it."""
     changed = hass.data.get(DATA_CHANGED_SLOTS) or {}
     return changed.get((esp_device_name.lower(), bridge_id.lower()), 0.0)
+
+
+def _valid_address(raw: str | None) -> str:
+    address = (raw or "").upper()
+    return "" if address == "00:00:00:00:00:00" else address
+
+
+def bridge_bond_address(data: Mapping[str, Any]) -> str:
+    """The address a bridge slot's bond is filed under, or ""."""
+    return _valid_address(data.get(BRIDGE_FIELD_IDENTITY_ADDRESS)) or (
+        _valid_address(data.get("mac"))
+    )
+
+
+def bridge_identity(data: Mapping[str, Any]) -> str:
+    """The identity of a bridge slot's brush, or "".
+
+    peer_identity on bridges from firmware 1.15.0; older bridges only know
+    the bond address, which is the identity for a brush with a fixed
+    address and all they can offer for one with a rotating address.
+    """
+    return _valid_address(data.get(BRIDGE_FIELD_PEER_IDENTITY)) or (
+        bridge_bond_address(data)
+    )
 
 
 async def async_unpair_bridge_slot(
@@ -378,8 +643,13 @@ class SonicareTransport(abc.ABC):
     async def unsubscribe_all(self) -> None:
         """Unsubscribe from all active notification subscriptions."""
 
-    async def set_notify_throttle(self, ms: int) -> None:
-        """Set the notification throttle on the bridge (no-op for direct BLE)."""
+    async def set_notify_throttle(self, ms: int) -> bool:
+        """Set the notification throttle on the bridge (no-op for direct BLE).
+
+        Returns whether the throttle is now in force - always, where there is
+        none to set.
+        """
+        return True
 
     @property
     def auto_tx_ack(self) -> bool:
@@ -397,12 +667,58 @@ class SonicareTransport(abc.ABC):
         """Register a callback invoked when the connection drops."""
 
 
+async def _cleanup_disconnected_client(client: BleakClient) -> None:
+    """Close the private D-Bus connection bleak opened for this client.
+
+    bleak only tears this down inside ``BleakClient.disconnect()`` — a
+    remote disconnect (``disconnected_callback``) never calls it, so the
+    connection is otherwise left open — and stays open, since dbus-fast
+    registers its socket with the event loop (``loop.add_reader``), which
+    keeps it alive until the process exits, not until Python garbage-collects it.
+    Until it actually closes, BlueZ keeps every ``StartNotify``
+    registration made on it alive, and re-arms them on the brush's next
+    connect — each one then delivers its own copy of every notification
+    (see GitHub issue #45).
+
+    Also used at call sites where the client may still be connected: on a
+    dead client, ``disconnect()`` is a fast no-op (skips BlueZ's
+    ``Device1.Disconnect`` since the link is already down, then closes
+    bleak's own bus). On a live one, it sends that D-Bus call and bleak
+    bounds the wait for BlueZ's reply itself (its own internal 10s
+    timeout) before closing the bus — an outer timeout here must not be
+    shorter than that, or it cancels ``disconnect()`` before it reaches
+    the bus-closing step, leaking the bus instead of closing it.
+    """
+    address = getattr(client, "address", "?")
+    try:
+        await client.disconnect()
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Bus cleanup for %s raised (ignored): %s", address, err)
+    else:
+        _LOGGER.debug("Bus cleanup for %s done", address)
+
+
 class BleakTransport(SonicareTransport):
     """Direct BLE transport using bleak."""
 
-    def __init__(self, hass: HomeAssistant, address: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        address: str,
+        bluetooth_adapter: Callable[[], str | None] | None = None,
+        bond_address: str | None = None,
+    ) -> None:
         self._hass = hass
         self._address = address
+        # The address the brush was paired under, when it differs from
+        # the identity the entry is keyed on.
+        self._bond_address = (
+            bond_address.upper()
+            if bond_address and bond_address.upper() != address.upper()
+            else None
+        )
+        # Read on every connect, like the bridge's pipelined-reads switch.
+        self._bluetooth_adapter = bluetooth_adapter or (lambda: None)
         self._client: BleakClient | None = None
         self._disconnect_cb: Callable[[], None] | None = None
         self._last_read_errors: dict[str, str] = {}
@@ -411,6 +727,27 @@ class BleakTransport(SonicareTransport):
         # Which scanner a connect should prefer, and which ones to keep
         # away from. Set by the coordinator from the entry's options.
         self.path_policy = ConnectionPathPolicy()
+        # True when the client was handed in rather than opened here. The
+        # lender closes it, so disconnect() must let go without closing.
+        self._borrowed = False
+        # Set while capture_gatt reads, so a second capture answers busy.
+        self.prefer_listed_services = False
+        self.last_list_error: str | None = None
+
+    @classmethod
+    def borrowing(
+        cls, hass: HomeAssistant, address: str, client: BleakClient
+    ) -> "BleakTransport":
+        """Wrap a connected client someone else owns.
+
+        The config flow already holds an open client when it probes a device;
+        this lets protocol code run over that link without opening a second
+        one. Closing the link stays the lender's job.
+        """
+        transport = cls(hass, address)
+        transport._client = client
+        transport._borrowed = True
+        return transport
 
     @property
     def is_connected(self) -> bool:
@@ -445,46 +782,197 @@ class BleakTransport(SonicareTransport):
             return None
         return int(rssi)
 
-    async def connect(self) -> None:
-        # Give the preferred scanner its moment before HA ranks the paths:
-        # it can only win if it has reported the brush by then.
-        await self.path_policy.wait_for_preferred(self._hass, self._address)
+    def _connect_device(self) -> BLEDevice | None:
+        """BLEDevice to connect with, or None when the brush is not in range.
 
+        After pairing in place, BlueZ keeps the device object it found
+        the brush under and only changes its address to the identity.
+        Bleak's scanner keeps listing that object under the old address
+        until the scanner restarts, so no scanner offers the identity
+        and every connect fails before reaching the radio. Connecting
+        through the scanner's entry for the bond address reaches the
+        same object.
+        """
         service_info = async_last_service_info(self._hass, self._address)
         if not service_info:
+            return None
+        if self._bond_address is None or async_scanner_devices_by_address(
+            self._hass, self._address, connectable=True
+        ):
+            return service_info.device
+        for scanner_device in async_scanner_devices_by_address(
+            self._hass, self._bond_address, connectable=True
+        ):
+            _LOGGER.debug(
+                "%s: no scanner lists the identity yet; connecting through "
+                "the bond address %s",
+                self._address,
+                self._bond_address,
+            )
+            return scanner_device.ble_device
+        return service_info.device
+
+    async def connect(self) -> None:
+        if self.is_connected:
+            # A second establish would orphan the live client, whose
+            # disconnect callback could later clear the new one.
+            return
+        fixed = self._bluetooth_adapter()
+        if not fixed or fixed == BLUETOOTH_ADAPTER_AUTO:
+            # Give the preferred scanner its moment before HA ranks the
+            # paths: it can only win if it has reported the brush by then.
+            # A fixed adapter leaves nothing to rank.
+            await self.path_policy.wait_for_preferred(
+                self._hass, self._address
+            )
+        device = self._connect_device()
+        if device is None:
             raise TransportError(f"Device {self._address} not in range")
+
+        if self._client is not None:
+            # The disconnected callback for this client was never
+            # delivered (link already dead) — still need disconnect() to
+            # close bleak's own D-Bus connection for it, or it leaks
+            # (see _cleanup_disconnected_client).
+            await _cleanup_disconnected_client(self._client)
+            self._client = None
 
         def _on_disconnect(_client):
             _LOGGER.info("%s: connection lost", self._address)
             self._client = None
             self._connection_path = None
             self._connected_scanner = None
+            # Scheduled before the disconnect callback: if that callback
+            # raises, cleanup must still happen or _client leaks its bus.
+            # _client is the now-dead client bleak handed us; self._client
+            # is already None above, so nothing else still references it.
+            self._hass.async_create_task(_cleanup_disconnected_client(_client))
             if self._disconnect_cb:
                 self._disconnect_cb()
 
         self._client = await bleak_establish(
-            BleakClient,
-            service_info.device,
+            fixed_scanner_client_class(self._bluetooth_adapter()),
+            device,
             "philips_sonicare",
             disconnected_callback=_on_disconnect,
             timeout=30.0,
         )
         self._connected_scanner = getattr(self._client, "_connected_scanner", None)
         self._connection_path = describe_connection_path(
-            self._hass, self._client, service_info.device
+            self._hass, self._client, device
         )
         _LOGGER.info("%s: connected via %s", self._address, self._connection_path)
 
+    async def pair(self, timeout: float) -> None:
+        """Pair (or, with an existing bond, encrypt) the live connection.
+
+        Used for stock ESPHome Bluetooth proxies, which only encrypt a
+        link when asked to (#52). Raises ProxyEncryptionError when the
+        proxy reports the pairing as failed, TransportError for anything
+        that says nothing about the bond (timeout, link drop, firmware
+        without pairing support).
+        """
+        if not self.is_connected:
+            raise TransportError(f"Device {self._address} not connected")
+        try:
+            paired = await asyncio.wait_for(self._client.pair(), timeout=timeout)
+        except asyncio.TimeoutError as err:
+            raise TransportError(
+                f"pairing through the Bluetooth proxy timed out after {timeout:.0f}s"
+            ) from err
+        except NotImplementedError as err:
+            raise TransportError(
+                "the Bluetooth proxy firmware does not support pairing"
+            ) from err
+        except Exception as err:  # noqa: BLE001 — raw API errors from bleak_esphome
+            if "pairing failed" in str(err).lower():
+                raise ProxyEncryptionError(
+                    f"encryption through the Bluetooth proxy failed: {err}"
+                ) from err
+            raise TransportError(
+                f"pairing through the Bluetooth proxy aborted: {err}"
+            ) from err
+        if paired is False:
+            # Older bleak_esphome reported a failed pairing by return value.
+            raise ProxyEncryptionError(
+                "encryption through the Bluetooth proxy failed"
+            )
+
     async def disconnect(self) -> None:
-        if self._client and self._client.is_connected:
-            try:
-                await self._client.disconnect()
-            except Exception:
-                pass
+        if self._borrowed:
+            # The client belongs to the caller (config flow); leave it open.
+            self._client = None
+            return
+        # Not gated on is_connected (see _cleanup_disconnected_client):
+        # practically unreachable with a stale client here, since
+        # _on_disconnect already nulls self._client first, but kept
+        # consistent with the rest of the file regardless.
+        if self._client:
+            await _cleanup_disconnected_client(self._client)
         self._client = None
 
     def pop_read_error(self, char_uuid: str) -> str | None:
         return self._last_read_errors.pop(char_uuid, None)
+
+    async def list_gatt_table(
+        self, timeout: float = 5.0
+    ) -> list[dict[str, Any]] | None:
+        """Return the GATT table of the live connection in the bridge's format.
+
+        Bleak resolved the table while connecting, so nothing goes over
+        the air here. Each service is ``{"uuid", "characteristics":
+        [{"uuid", "properties", "value_handle"}]}``. BlueZ numbers a
+        characteristic by its declaration handle, the ESPHome proxy
+        backend by its value handle; both are turned into the value
+        handle the bridge reports. Returns None when not connected.
+        """
+        self.last_list_error = None
+        if not self.is_connected:
+            self.last_list_error = "not_connected"
+            return None
+        backend = getattr(self._client, "_backend", None)
+        declaration_handles = "bluezdbus" in (type(backend).__module__ or "")
+        table: list[dict[str, Any]] = []
+        try:
+            for service in self._client.services:
+                chars = []
+                for char in service.characteristics:
+                    handle = getattr(char, "handle", None)
+                    if handle is not None and declaration_handles:
+                        handle += 1
+                    chars.append({
+                        "uuid": str(char.uuid).lower(),
+                        "properties": list(char.properties),
+                        "value_handle": handle,
+                    })
+                table.append({"uuid": str(service.uuid).lower(), "characteristics": chars})
+        except Exception as err:  # noqa: BLE001 — services not resolved
+            _LOGGER.debug("GATT table not available: %s", err)
+            self.last_list_error = str(err)
+            return None
+        return table
+
+    async def read_chars_connected(
+        self, char_uuids: list[str]
+    ) -> dict[str, bytes | None]:
+        """Read characteristics over the live connection, one after another.
+
+        Unlike read_chars, which opens a connection of its own, this
+        stops as soon as the brush disconnects. A characteristic that
+        answers with 0 bytes comes back as b"", a failed read as None.
+        """
+        results: dict[str, bytes | None] = {}
+        for char_uuid in char_uuids:
+            if not self.is_connected:
+                break
+            try:
+                # A blank value stays b"", unlike read_char
+                results[char_uuid] = bytes(await self._client.read_gatt_char(char_uuid))
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.debug("Read failed for %s: %s", char_uuid, e)
+                self._last_read_errors[char_uuid] = str(e)
+                results[char_uuid] = None
+        return results
 
     async def read_char(self, char_uuid: str) -> bytes | None:
         if not self.is_connected:
@@ -499,15 +987,16 @@ class BleakTransport(SonicareTransport):
 
     async def read_chars(self, char_uuids: list[str]) -> dict[str, bytes | None]:
         results: dict[str, bytes | None] = {u: None for u in char_uuids}
-        service_info = async_last_service_info(self._hass, self._address)
-        if not service_info:
+        device = self._connect_device()
+        if device is None:
             _LOGGER.debug("Device %s not in range", self._address)
             return results
 
         client: BleakClient | None = None
         try:
             client = await bleak_establish(
-                BleakClient, service_info.device, "philips_sonicare", timeout=30.0
+                fixed_scanner_client_class(self._bluetooth_adapter()),
+                device, "philips_sonicare", timeout=30.0,
             )
             if not client or not client.is_connected:
                 return results
@@ -522,11 +1011,8 @@ class BleakTransport(SonicareTransport):
         except Exception as err:
             _LOGGER.debug("BLE poll error (device likely sleeping): %s", err)
         finally:
-            if client and client.is_connected:
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+            if client:
+                await _cleanup_disconnected_client(client)
         return results
 
     async def write_char(self, char_uuid: str, data: bytes) -> None:
@@ -568,6 +1054,9 @@ class BleakTransport(SonicareTransport):
 class EspBridgeTransport(SonicareTransport):
     """BLE transport via ESP32 ESPHome bridge."""
 
+    # Class default so instances built without __init__ (tests) have it too.
+    _bond_keys_fix: bool = False
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -587,6 +1076,16 @@ class EspBridgeTransport(SonicareTransport):
         # is always lowercase on the wire — canonicalize here so service-name
         # building and bridge_id event filtering stay consistent.
         self._esp_bridge_id = (esp_bridge_id or "").lower()
+        # char uuid → service uuid from the last list_gatt_table() call
+        self._listed_char_services: dict[str, str] = {}
+        # Set by capture_gatt: address reads through the listed table first,
+        # so a model whose layout differs from CHAR_SERVICE_MAP (or a Kids
+        # handle before its overrides are set) is read where it really is.
+        self.prefer_listed_services = False
+        self.last_list_error: str | None = None
+        # Characteristics whose last read succeeded with an empty value
+        # (read_char returns None for those, as for a failed read).
+        self._empty_reads: set[str] = set()
         self._setup_done = False
         self._device_connected = False
         self._esp_alive = False
@@ -607,12 +1106,31 @@ class EspBridgeTransport(SonicareTransport):
         self._last_read_errors: dict[str, str] = {}
         self._notify_callbacks: dict[str, Callable[[str, bytes], None]] = {}
         self._detected_mac: str | None = address if ":" in address else None
+        # For an entry keyed by the brush's identity: the address the bridge
+        # files its bond under, kept up to date from events matched through
+        # peer_identity (see _is_other_brush).
+        self._bond_address: str | None = None
+        self._identity_cb: Callable[[str, str], None] | None = None
         self._bridge_version: str | None = None
         # Build environment reported by the bridge (info events, firmware
         # >= 1.10.0): which ESPHome/ESP-IDF the running firmware was built
         # with. Purely diagnostic — surfaced by the ESP Build sensor.
         self._esphome_version: str | None = None
         self._idf_version: str | None = None
+        # True once the bridge reports that its firmware carries ESPHome's
+        # workaround for the ESP-IDF 5.5.6 bond loss (esphome#22559). Bridges
+        # without the workaround, and older bridge firmware, never send it.
+        self._bond_keys_fix = False
+        # Chip and where rotating peer addresses get resolved (firmware
+        # >= 1.14.2): "host", "ctrl" or "ctrl_priv". See
+        # esphome/KNOWN_ISSUES.md for why "ctrl" loses rotating brushes.
+        self._chip: str | None = None
+        self._addr_res: str | None = None
+        # Called when any of the build fields above changes. The info event
+        # often arrives after the coordinator's setup has already read them
+        # (e.g. right after a reflash), so checks that depend on them must
+        # re-run then instead of waiting for the next brush connection.
+        self._build_info_cb: Callable[[], None] | None = None
         self._pending_info: asyncio.Future[dict[str, str]] | None = None
         self._ble_paired: str | None = None
         self._needs_resubscribe = False
@@ -648,7 +1166,17 @@ class EspBridgeTransport(SonicareTransport):
         keeps the session characteristics in a service of its own, and
         addressing the storage service it does not have would simply fail.
         """
-        svc = self.char_service_overrides.get(char_uuid) or CHAR_SERVICE_MAP.get(char_uuid)
+        if getattr(self, "prefer_listed_services", False):
+            listed = self._listed_char_services.get(char_uuid.lower())
+            if listed:
+                return listed
+        svc = (
+            self.char_service_overrides.get(char_uuid)
+            or CHAR_SERVICE_MAP.get(char_uuid)
+            # Characteristics the integration does not know (GATT capture)
+            # are found through the table of the last list_gatt_table().
+            or self._listed_char_services.get(char_uuid.lower())
+        )
         if not svc:
             raise TransportError(f"No service UUID mapping for characteristic {char_uuid}")
         return svc
@@ -694,6 +1222,57 @@ class EspBridgeTransport(SonicareTransport):
         return self._detected_mac
 
     @property
+    def bond_address(self) -> str | None:
+        """The address the bridge files this brush's bond under."""
+        return self._bond_address or self._detected_mac
+
+    def set_bond_address(self, address: str | None) -> None:
+        self._bond_address = address.upper() if address else None
+
+    def set_identity_callback(self, cb: Callable[[str, str], None]) -> None:
+        """Register a callback for (peer_identity, mac) of our brush's status events."""
+        self._identity_cb = cb
+
+    def _is_other_brush(self, data: Mapping[str, Any]) -> bool:
+        """True when a bridge event names a brush other than ours.
+
+        An event matches by ``mac`` — our address or our bond address — or by
+        ``peer_identity``. Bridges from firmware 1.15.0 add the latter when
+        the brush's identity differs from the address its bond is filed
+        under, which for a brush with a rotating address changes with every
+        new pairing. Events without a mac, or before we know ours, pass as
+        before.
+        """
+        mac = data.get("mac", "")
+        if not mac or not self._detected_mac:
+            return False
+        ours = self._detected_mac.upper()
+        mac = mac.upper()
+        if mac == ours or (self._bond_address and mac == self._bond_address):
+            return False
+        return data.get("peer_identity", "").upper() != ours
+
+    def _note_identity(self, data: Mapping[str, Any]) -> None:
+        """Follow our brush's bond address and report its identity.
+
+        Called for status events that passed _is_other_brush. A new bond
+        address shows up when the brush was paired again; the identity lets
+        an entry still keyed by its bond address switch over.
+        """
+        identity = (data.get("peer_identity") or "").upper()
+        mac = (data.get("mac") or "").upper()
+        if not identity or not mac or mac == "00:00:00:00:00:00":
+            return
+        if (
+            self._detected_mac
+            and identity == self._detected_mac.upper()
+            and mac != identity
+        ):
+            self._bond_address = mac
+        if self._identity_cb is not None:
+            self._identity_cb(identity, mac)
+
+    @property
     def bridge_version(self) -> str | None:
         return self._bridge_version
 
@@ -704,6 +1283,37 @@ class EspBridgeTransport(SonicareTransport):
     @property
     def idf_version(self) -> str | None:
         return self._idf_version
+
+    @property
+    def bond_keys_fix(self) -> bool:
+        return self._bond_keys_fix
+
+    def _update_bond_keys_fix(self, data: Mapping[str, Any]) -> bool:
+        """Take the bond-keys flag from an info event; True if it changed.
+
+        Every info event of bridge >= 1.10.0 carries ``idf_version``, so a
+        missing flag next to it means the workaround is not in this build.
+        Events without ``idf_version`` (heartbeats) leave the flag alone.
+        """
+        if "idf_version" not in data:
+            return False
+        fix = str(data.get("bond_keys_fix", "")).strip().strip("\"'") == "true"
+        if fix == self._bond_keys_fix:
+            return False
+        self._bond_keys_fix = fix
+        return True
+
+    @property
+    def chip(self) -> str | None:
+        return self._chip
+
+    @property
+    def addr_res(self) -> str | None:
+        return self._addr_res
+
+    def set_build_info_callback(self, cb: Callable[[], None]) -> None:
+        """Register a callback for changes of the reported build fields."""
+        self._build_info_cb = cb
 
     @property
     def auto_tx_ack(self) -> bool:
@@ -775,7 +1385,7 @@ class EspBridgeTransport(SonicareTransport):
         def _handle_event(event: Event) -> None:
             data = event.data
             mac = data.get("mac", "")
-            if mac and self._detected_mac and mac.upper() != self._detected_mac.upper():
+            if self._is_other_brush(data):
                 return
 
             uuid = data.get("uuid", "")
@@ -797,6 +1407,11 @@ class EspBridgeTransport(SonicareTransport):
                 # event, which would leave them running into the batch
                 # timeout (observed: 3 empty chars stalled a 3 s poll
                 # batch to the full 48 s ceiling).
+                # Only a read that succeeded is empty: a late error event
+                # (bridge read_timeout after HA gave up) carries no payload
+                # either.
+                if uuid in self._pending_reads and not error:
+                    self._empty_reads.add(uuid)
                 self._resolve_pending_reads(uuid, None)
                 return
 
@@ -825,8 +1440,9 @@ class EspBridgeTransport(SonicareTransport):
         @callback
         def _handle_status_event(event: Event) -> None:
             mac = event.data.get("mac", "")
-            if mac and self._detected_mac and mac.upper() != self._detected_mac.upper():
+            if self._is_other_brush(event.data):
                 return
+            self._note_identity(event.data)
 
             status = event.data.get("status", "")
             version = event.data.get("version")
@@ -846,13 +1462,23 @@ class EspBridgeTransport(SonicareTransport):
 
             # Build-environment fields ride on info events only (not on
             # heartbeats), so keep the last seen value.
+            build_changed = False
             for key, attr in (
                 ("esphome_version", "_esphome_version"),
                 ("idf_version", "_idf_version"),
+                ("chip", "_chip"),
+                ("addr_res", "_addr_res"),
             ):
                 value = event.data.get(key)
                 if value:
-                    setattr(self, attr, str(value).strip().strip("\"'").strip())
+                    value = str(value).strip().strip("\"'").strip()
+                    if value != getattr(self, attr):
+                        setattr(self, attr, value)
+                        build_changed = True
+            if self._update_bond_keys_fix(event.data):
+                build_changed = True
+            if build_changed and self._build_info_cb is not None:
+                self._build_info_cb()
 
             self._last_heartbeat = time.monotonic()
             was_alive = self._esp_alive
@@ -950,6 +1576,9 @@ class EspBridgeTransport(SonicareTransport):
             elapsed = time.monotonic() - self._last_heartbeat
             if elapsed > ESP_HEARTBEAT_TIMEOUT and self._esp_alive:
                 self._esp_alive = False
+                # Without heartbeats nothing reports the BLE link either; the
+                # next heartbeat sets it again from its ble_connected field.
+                self._device_connected = False
                 self._cancel_pending_reads()
                 if self._disconnect_cb:
                     self._disconnect_cb()
@@ -1032,6 +1661,7 @@ class EspBridgeTransport(SonicareTransport):
     async def read_char(
         self, char_uuid: str, timeout: float = ESP_READ_TIMEOUT
     ) -> bytes | None:
+        self._empty_reads.discard(char_uuid)
         if not self._setup_done:
             return None
         service_uuid = self._get_service_uuid(char_uuid)
@@ -1057,6 +1687,10 @@ class EspBridgeTransport(SonicareTransport):
             self._discard_pending_read(char_uuid, future)
             _LOGGER.debug("Read timeout for %s (other reads continue)", char_uuid)
             return None
+
+    def read_was_empty(self, char_uuid: str) -> bool:
+        """True when the last read of the characteristic returned 0 bytes."""
+        return char_uuid in self._empty_reads
 
     async def read_chars(self, char_uuids: list[str]) -> dict[str, bytes | None]:
         if not self._setup_done:
@@ -1246,10 +1880,6 @@ class EspBridgeTransport(SonicareTransport):
     async def list_services(self, timeout: float = 5.0) -> list[str]:
         """Enumerate the connected device's GATT services via the bridge.
 
-        Calls ``ble_list_services`` and collects the resulting per-service
-        events (one ``esphome.philips_sonicare_ble_services`` event per
-        service, keyed by ``service_index`` / ``service_count``).
-
         Returns the discovered service UUIDs in discovery order, each
         normalised to the canonical 128-bit lowercase form so callers can
         compare directly against ``SVC_*`` constants. Returns an empty
@@ -1258,24 +1888,54 @@ class EspBridgeTransport(SonicareTransport):
         since older bridges and disconnected sessions both look the same
         from here.
         """
+        table = await self.list_gatt_table(timeout)
+        return [svc["uuid"] for svc in table or []]
+
+    async def list_gatt_table(
+        self, timeout: float = 5.0
+    ) -> list[dict[str, Any]] | None:
+        """Return the connected device's GATT table as seen by the bridge.
+
+        Calls ``ble_list_services`` and collects the resulting per-service
+        events (one ``esphome.philips_sonicare_ble_services`` event per
+        service, keyed by ``service_index`` / ``service_count``). Each
+        service is ``{"uuid", "characteristics": [{"uuid", "properties",
+        "value_handle"}]}`` with canonical UUIDs and bleak-style property
+        names; ``value_handle`` is None for bridges before 1.16.0, which do
+        not send it. A service whose characteristics the bridge could not
+        list carries ``chars_error``. Returns None on timeout, service-call
+        failure or a bridge error; ``last_list_error`` then says which.
+        """
+        self.last_list_error = None
         if not self.is_connected:
-            return []
+            self.last_list_error = "not_connected"
+            return None
 
         loop = self._hass.loop
-        result_future: asyncio.Future[list[str]] = loop.create_future()
-        collected: dict[int, str] = {}
+        result_future: asyncio.Future[list[dict[str, Any]] | None] = (
+            loop.create_future()
+        )
+        collected: dict[int, dict[str, Any]] = {}
         expected_count: int | None = None
 
         @callback
         def _handler(event: Event) -> None:
             nonlocal expected_count
             data = event.data
-            mac = data.get("mac", "")
-            if (
-                mac
-                and self._detected_mac
-                and mac.upper() != self._detected_mac.upper()
-            ):
+            # Another slot or ESP answering its own ble_list_services: its
+            # mac may not tell us apart yet (setup flow before the info event).
+            bridge_id = str(data.get("bridge_id", "")).lower()
+            if bridge_id and self._esp_bridge_id and bridge_id != self._esp_bridge_id:
+                return
+            if self._is_other_brush(data):
+                return
+            if data.get("error"):
+                # Bridges from 1.16.0 on answer failures right away instead
+                # of leaving us to run into the timeout.
+                _LOGGER.debug("ESP list_services failed: %s", data["error"])
+                self.last_list_error = str(data["error"])
+                if not result_future.done():
+                    result_future.set_result(None)
                 return
             try:
                 count = int(data.get("service_count", "0"))
@@ -1284,7 +1944,14 @@ class EspBridgeTransport(SonicareTransport):
                 return
             uuid = data.get("service_uuid") or ""
             if uuid:
-                collected[index] = self._canonical_uuid(uuid)
+                collected[index] = {
+                    "uuid": self._canonical_uuid(uuid),
+                    "characteristics": parse_service_chars(
+                        str(data.get("service_chars") or "")
+                    ),
+                }
+                if data.get("chars_error"):
+                    collected[index]["chars_error"] = str(data["chars_error"])
             if expected_count is None:
                 expected_count = count
             if (
@@ -1292,8 +1959,7 @@ class EspBridgeTransport(SonicareTransport):
                 and len(collected) >= expected_count
                 and not result_future.done()
             ):
-                ordered = [collected[i] for i in sorted(collected)]
-                result_future.set_result(ordered)
+                result_future.set_result([collected[i] for i in sorted(collected)])
             elif expected_count == 0 and not result_future.done():
                 result_future.set_result([])
 
@@ -1305,16 +1971,24 @@ class EspBridgeTransport(SonicareTransport):
                 {},
                 blocking=True,
             )
-            return await asyncio.wait_for(result_future, timeout=timeout)
+            table = await asyncio.wait_for(result_future, timeout=timeout)
         except (HomeAssistantError, asyncio.TimeoutError) as err:
             _LOGGER.debug("ESP list_services failed: %s", err)
-            return []
+            self.last_list_error = "no_answer"
+            return None
         finally:
             unsub()
+        if table:
+            self._listed_char_services = {
+                char["uuid"]: svc["uuid"]
+                for svc in table
+                for char in svc["characteristics"]
+            }
+        return table
 
-    async def set_notify_throttle(self, ms: int) -> None:
+    async def set_notify_throttle(self, ms: int) -> bool:
         if not self.is_connected:
-            return
+            return False
         try:
             await self._hass.services.async_call(
                 "esphome",
@@ -1322,8 +1996,10 @@ class EspBridgeTransport(SonicareTransport):
                 {"throttle_ms": str(ms)},
                 blocking=True,
             )
-        except HomeAssistantError:
-            pass
+        except HomeAssistantError as err:
+            _LOGGER.debug("Could not set the notification throttle: %s", err)
+            return False
+        return True
 
     async def set_pair_mode(self, enabled: bool, timeout_s: int = 60) -> None:
         """Arm (enabled=True) or cancel (enabled=False) pair-mode on the bridge.
@@ -1360,3 +2036,40 @@ class EspBridgeTransport(SonicareTransport):
 
     def set_disconnect_callback(self, cb: Callable[[], None]) -> None:
         self._disconnect_cb = cb
+
+
+_PROP_LETTERS = {
+    "R": "read",
+    "W": "write",
+    "w": "write-without-response",
+    "N": "notify",
+    "I": "indicate",
+}
+
+
+def parse_service_chars(raw: str) -> list[dict[str, Any]]:
+    """Parse a bridge ``service_chars`` field: "uuid/props[/handle],...".
+
+    Bridges before 1.16.0 send ``uuid/props`` (props left out when empty),
+    later ones append the value handle in hex — the handle of the value
+    attribute, one above the declaration handle BlueZ/bleak report.
+    """
+    chars: list[dict[str, Any]] = []
+    for item in filter(None, raw.split(",")):
+        parts = item.split("/")
+        entry: dict[str, Any] = {
+            "uuid": EspBridgeTransport._canonical_uuid(parts[0]),
+            "properties": [
+                _PROP_LETTERS[c]
+                for c in (parts[1] if len(parts) > 1 else "")
+                if c in _PROP_LETTERS
+            ],
+            "value_handle": None,
+        }
+        if len(parts) > 2 and parts[2]:
+            try:
+                entry["value_handle"] = int(parts[2], 16)
+            except ValueError:
+                pass
+        chars.append(entry)
+    return chars

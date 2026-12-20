@@ -8,6 +8,44 @@
      an Unreleased block placed between two releases would be served as part of
      the release above it. -->
 
+## Unreleased
+
+- **The bond-loss build warning also covers ESP-IDF 6.1.1**, the default of ESPHome 2026.12, which has the same bug as 5.5.6 ([espressif/esp-idf#19286](https://github.com/espressif/esp-idf/issues/19286)). It stays quiet when ESPHome links its workaround (native ESP-IDF toolchain on Linux or macOS). Build-time change only.
+
+## v1.16.1 — 2026-12-14
+
+- **The info event reports `bond_keys_fix`** when ESPHome links its workaround for the ESP-IDF 5.5.6 bond loss ([esphome#22559](https://github.com/esphome/esphome/pull/22559)), which it does with the native ESP-IDF toolchain on ESPHome 2026.11 and newer, but not with PlatformIO or on Windows. The integration then skips the repair issue that recommends ESP-IDF 5.5.5; bridges that don't send the field keep it, so `MIN_BRIDGE_VERSION` stays 1.4.0 ([#60](https://github.com/mtheli/philips_sonicare_ble/issues/60)).
+- **The ESP-IDF 5.5.6 build warning is skipped** under the same condition. Build-time change only.
+
+## v1.16.0 — 2026-11-24
+
+- **`ble_list_services` answers failures instead of staying silent.** When the brush is not connected, service discovery is incomplete, memory runs out or the GATT cache cannot be read, the bridge sends one `_ble_services` event with `error` (`not_connected`, `no_memory`, `gattc_error`). Until now it only logged the failure, and Home Assistant waited 5 seconds before falling back to probing single characteristics. A service list that comes back empty is answered with `service_count` `0`.
+- **`ble_list_services` names each characteristic's handle.** Entries in `service_chars` read `<uuid>/<props>/<handle>`, the handle of the characteristic's value as four hex digits (e.g. `0x2A19/RN/0032`). That is one above the declaration handle BlueZ and `sonicare_scan.py` report; the integration's new `capture_gatt` action converts it, so its captures match those from `sonicare_scan.py`. Integrations that read only uuid and properties keep working.
+- **A service whose characteristics cannot be listed is marked.** If allocating or reading its characteristic table fails, the service's event carries `chars_error` (`no_memory`, `gattc_error`) next to an empty `service_chars`, instead of looking like a service without characteristics.
+
+## v1.15.1 — 2026-11-08
+
+- **Builds with ESPHome 2026.11.** ESPHome 2026.5 moved `format_hex` and the other heap-allocating helpers to `alloc_helpers.h`; from 2026.11 on `helpers.h` no longer brings them along, and the build failed with `'format_hex' was not declared in this scope`. The bridge includes the new header where it exists, so older ESPHome versions keep building as well. Reported by @bvalat in [#50](https://github.com/mtheli/philips_sonicare_ble/issues/50).
+- **`ble_unpair_mac` replies name the MAC they were asked about.** `bond_removed`, `bond_not_found` and `bond_removal_failed` carry the new field `requested_mac`. Until now the MAC from the call was meant to travel in `mac`, but every status event overwrites `mac` with the slot's brush, so the reply named the wrong device. `mac` keeps its meaning. The integration does not use this service, so nothing changes for it.
+
+## v1.15.0 — 2026-10-27
+
+- **The bridge reports the identity a brush handed over during pairing.** `ble_get_info` and `pair_complete` carry a new field `peer_identity`. A bond is filed under the address the brush used while pairing; for a brush with a rotating address that is one of its private addresses and changes with every new pairing, while `peer_identity` stays the same. It comes from the bond the bridge already stores, so existing pairings report it too. Brushes with a fixed address, and brushes without a bond, report the same value as `identity_address`. `mac` and `identity_address` keep their meaning.
+- **Every event about the brush names its identity when it differs from `mac`.** Data, status (heartbeat and `ready` included) and service-list events add `peer_identity` for a brush with a rotating address, so HA can recognise it after a new pairing without asking the bridge first. Brushes with a fixed address don't get the field; a missing field means the identity is `mac`.
+- **`identity_address` is deprecated as a name.** It has always held the address the bond is filed under, not the brush's identity. The field stays for older integrations; new code reads `peer_identity`.
+- **The error after pairing a brush with a rotating address links the new ESP bridge known issues page.** The known issues for the bridge, ESPHome and ESP-IDF moved to `esphome/KNOWN_ISSUES.md` ([section](https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips)); the old link still works. Only the log text changes.
+
+## v1.14.2 — 2026-10-26
+
+- **The bridge reports its chip and how it resolves rotating addresses.** `ble_get_info` now carries `chip` (e.g. `esp32s3`) and `addr_res`: `host` on the original ESP32 or with the build option below, `ctrl` on newer chips, `ctrl_priv` when local privacy is on.
+- **An error is logged right after pairing a brush with a rotating address on a chip that cannot follow it.** On every chip but the original ESP32 the controller resolves rotating addresses, so such a bond does not reconnect. The message names the fix: `-DCONFIG_BT_BLE_RPA_SUPPORTED=0` under `esphome: build_flags` moves resolution to the host, and the pairing stays valid ([known issue](https://github.com/mtheli/philips_sonicare_ble/blob/master/docs/KNOWN_ISSUES.md#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips)). `pair_complete` carries `addr_res` and `rpa`, so Home Assistant can warn during setup.
+- **Builds for chips other than the original ESP32 print a hint** about brushes with a rotating address, with the build option and a link to the known issue. It is skipped when the build already sets the option.
+
+## v1.14.1 — 2026-10-25
+
+- **Builds with ESP-IDF 5.5.6 print a warning.** ESP-IDF 5.5.6, the default of ESPHome 2026.10.0, forgets a pairing after the first reconnect ([espressif/esp-idf#19286](https://github.com/espressif/esp-idf/issues/19286)). The build still runs, but a framed warning names the YAML pin to 5.5.5 and links the known issue.
+- **No more deprecation warnings on ESPHome 2026.8 and later.** `ESPBTDevice::address_str()` is deprecated there and removed in ESPHome 2027.2.0; the bridge now formats the scanned address itself, with the same `AA:BB:CC:DD:EE:FF` text as before, so it keeps building on older ESPHome versions as well ([#41](https://github.com/mtheli/philips_sonicare_ble/issues/41)).
+
 ## v1.14.0 — 2026-08-25
 
 - **CHANGE_IND_RESP now carries a two-byte body** (`FE FF 09 00 02 00 00`) instead of one (`FE FF 09 00 01 00`). Two bytes is the form handles are known to accept, verified across 250 indications on an HX742A; the short form was in use while an HX6600 kept ending the link (`reason=0x13`) about 100 ms after its first change indication, but that abort turned out to have a cause in the integration and the short form was never retested on its own ([#33](https://github.com/mtheli/philips_sonicare_ble/issues/33)).
@@ -272,7 +310,7 @@
   [`esphome/SETUP.md`](SETUP.md#multi-device-setup)
   for board guidance.
 
-- **New sample config: [`atom-lite-triple.yaml`](atom-lite-triple.yaml)**
+- **New sample config: [`atom-lite-triple.yaml`](examples/atom-lite-triple.yaml)**
   for 3-brush setups on Atom Lite. Bumps `CONFIG_BT_GATTC_NOTIF_REG_MAX`
   to 50 (3 × 11 subs + headroom), trims `CONFIG_BT_ACL_CONNECTIONS` and
   `CONFIG_BTDM_CTRL_BLE_MAX_CONN` to 5 (4 wasted ~8 KB heap in our

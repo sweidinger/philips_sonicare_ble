@@ -29,6 +29,37 @@ MIN_BRIDGE_VERSION = "1.4.0"
 # transport reads sequentially against those.
 BRIDGE_PIPELINED_READS_VERSION = "1.7.0"
 
+# Bridge event fields naming the brush. identity_address is deprecated: it
+# holds the address the bond is filed under, which for a brush with a rotating
+# address is a private one and changes with every new pairing. The identity the
+# brush keeps is in peer_identity (bridge firmware 1.15.0). Read identity_address
+# only as a fallback for older bridges; drop it once MIN_BRIDGE_VERSION reaches
+# 1.15.0.
+BRIDGE_FIELD_IDENTITY_ADDRESS = "identity_address"  # deprecated
+BRIDGE_FIELD_PEER_IDENTITY = "peer_identity"
+
+# ESP-IDF releases whose Bluetooth stack forgets a bond after the first
+# reconnect (espressif/esp-idf#19286): re-encrypting with the stored key clears
+# the key in memory, and the disconnect then deletes the device record. Only a
+# reboot of the ESP reloads it from flash. ESP-IDF 5.5.6 is the default of
+# ESPHome 2026.10/2026.11, 6.1.1 of ESPHome 2026.12; 5.5.7 and the 6.1 branch
+# after 6.1.1 carry the fix. Bridges built with one of these raise a Repairs
+# warning, unless the bridge reports ESPHome's workaround (bond_keys_fix).
+IDF_BOND_LOSS_VERSIONS = ("5.5.6", "6.1.1")
+IDF_BOND_LOSS_ISSUE_URL = (
+    "https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md"
+    "#esp-bridge-loses-pairings-with-esp-idf-556"
+)
+
+# Bridges on chips other than the original ESP32 resolve rotating addresses in
+# the controller and lose a brush with a rotating address after the first
+# session, unless the build moves resolution to the host. Bridge firmware
+# 1.14.2+ reports both facts in pair_complete (rpa, addr_res).
+ROTATING_ADDRESS_ISSUE_URL = (
+    "https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md"
+    "#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips"
+)
+
 # ── ESP bridge firmware update entity ────────────────────────────────────────
 # The latest available bridge firmware version is read straight from the repo
 # (same VERSION file the firmware bakes in at build time) so users are notified
@@ -95,6 +126,15 @@ CHAR_AVAILABLE_ROUTINE_IDS = "477ea600-a260-11e4-ae37-0002a5d54022"
 CHAR_ACTIVE_FEATURE = "477ea600-a260-11e4-ae37-0002a5d54030"
 CHAR_MOTOR_RUNTIME = "477ea600-a260-11e4-ae37-0002a5d54040"
 CHAR_HANDLE_TIME = "477ea600-a260-11e4-ae37-0002a5d54050"
+# The handle's clock counts seconds from whatever it was last set to - from
+# zero after a flat battery. Set to the date, it stamps each session with
+# the date as well. A reading this large can only be one.
+HANDLE_CLOCK_DATE_MIN = 1_500_000_000
+# Fired for every session newly held in the session history; ``backfill``
+# says it was found going back through the handle's store rather than
+# fetched as it ended. Sessions the handle already kept when the history
+# began are added without one.
+EVENT_STORED_SESSION = "philips_sonicare_ble_stored_session"
 
 # ── Routine Service (0x0002) ─────────────────────────────────────────────────
 # Current session ID
@@ -138,11 +178,15 @@ CHAR_LOADED_SESSION = "477ea600-a260-11e4-ae37-0002a5d540f0"
 # The notification on CHAR_ACTIVE_SESSION_ID that precedes it announces the
 # transfer: session id, payload length, and two trailing bytes.
 #
-# Only the routine record is requested. It is the one that describes the
-# session itself, and asking for it alone keeps the exchange to a single
-# round-trip in the seconds between the motor stopping and the handle
-# switching itself off.
+# The routine record is requested first: it is the one that describes the
+# session itself, and the seconds between the motor stopping and the handle
+# switching itself off may allow no more. Handles with a pressure sensor are
+# then asked how long the same session was brushed too hard.
 SESSION_RECORD_ROUTINE = 0
+# Beside each session the handle files how long it was brushed at each of
+# three levels of pressure: a few bytes, and kept like the session itself.
+# The second record asked for, on handles with a pressure sensor.
+SESSION_RECORD_PRESSURE_SUMMARY = 5
 SESSION_ACTION_START = 0
 # The control point answers as well as takes orders: when a transfer is done
 # the handle notifies its status there, and that - not the arrival of data -
@@ -240,6 +284,8 @@ CHAR_SETTINGS = "477ea600-a260-11e4-ae37-0002a5d54420"
 # is the only "is a session happening" signal on handles that report no
 # brushing state of their own.
 HANDLE_STATE_RUNNING = 2
+# The state a handle reports while it sits on its charger.
+HANDLE_STATE_CHARGING = 3
 
 HANDLE_STATES = {
     0: "off",
@@ -342,6 +388,11 @@ KIDS_CHAR_SERVICE_OVERRIDE: dict[str, str] = {
 def is_kids_model(model: str) -> bool:
     """True for the Sonicare for Kids family (HX63xx)."""
     return (model or "").upper().startswith("HX63")
+
+
+# How many past sessions a Kids handle is asked for: the newest 32 are the
+# ones it is known to hand out. It has no counter that says.
+KIDS_SESSIONS_KEPT = 32
 
 
 def uses_direct_session_read(model: str) -> bool:
@@ -717,12 +768,97 @@ CHAR_SERVICE_MAP: dict[str, str] = {
 CONF_ADDRESS = "address"
 CONF_SERVICES = "services"
 
+# The Condor ports each product enumerated on the last clean session, keyed by
+# product id: ``{"0": ["firmware", ...], "1": ["Sonicare", ...]}``. Written by
+# the coordinator, read by the platforms. Absent until a session has run, which
+# is why every port gate needs a service-based fallback.
+#
+# This is a sibling of CONF_SERVICES rather than a nesting inside it: four call
+# sites read CONF_SERVICES as a flat lower-cased set, and reshaping it would
+# force a migration of every existing entry for no gain.
+CONF_CONDOR_PORTS = "condor_ports"
+
+# The product id every device-level Condor port lives on. Product "0" is the
+# framework (firmware, time, echo); the handle's own ports are on "1". The
+# product *name* differs between models ("Product 1" vs "Product MCU"), the id
+# does not — so gates key on the id.
+CONDOR_DEVICE_PRODUCT = "1"
+
+# Product "0" is the framework side: firmware, clock, echo. On a handle with
+# no Device Information service its ``firmware`` port is the only place a
+# version string comes from.
+CONDOR_FRAMEWORK_PRODUCT = "0"
+
+# Ports whose presence decides whether entities are created. Anything not in
+# here can come and go without an entity churning.
+CONDOR_PORT_BRUSHHEAD = "BrushHead"
+CONDOR_PORT_SENSORDATA = "SensorData"
+CONDOR_PORT_SESSIONSTORAGE = "SessionStorage"
+CONDOR_GATING_PORTS: tuple[str, ...] = (
+    CONDOR_PORT_BRUSHHEAD,
+    CONDOR_PORT_SENSORDATA,
+    CONDOR_PORT_SESSIONSTORAGE,
+)
+
+
+def learned_condor_ports(data: dict) -> dict[str, set[str]] | None:
+    """The enumerated port set from a config entry, or None if never learned.
+
+    ``None`` and an empty mapping mean different things: nothing has been
+    learned yet (fall back to the service gate) versus a handle that
+    enumerated nothing.
+    """
+    stored = data.get(CONF_CONDOR_PORTS)
+    if stored is None:
+        return None
+    return {prod: set(ports) for prod, ports in stored.items()}
+
+
+def condor_serves_port(
+    ports: dict[str, set[str]] | None,
+    port: str,
+    *,
+    default: bool,
+    product: str = CONDOR_DEVICE_PRODUCT,
+) -> bool:
+    """True when the handle is known to enumerate ``port``.
+
+    ``default`` applies while no port list has been learned — it carries the
+    behaviour the service gate had before, so an entry that has never
+    connected keeps exactly the entities it had.
+    """
+    if ports is None:
+        return default
+    return port in ports.get(product, set())
+
 CONF_TRANSPORT_TYPE = "transport_type"
 TRANSPORT_BLEAK = "bleak"
 TRANSPORT_ESP_BRIDGE = "esp_bridge"
+# A gateway near the brush holds the BLE link and talks MQTT (Condor only).
+TRANSPORT_MQTT_GATEWAY = "mqtt_gateway"
+
+
+def condor_keeps_sessions(data: dict) -> bool:
+    """Whether a Condor handle's stored sessions are collected.
+
+    It has to be known to serve the SessionStorage port, and be reached
+    over Bluetooth: the record transfer has not been tried through an MQTT
+    gateway.
+    """
+    return data.get(CONF_TRANSPORT_TYPE) != TRANSPORT_MQTT_GATEWAY and condor_serves_port(
+        learned_condor_ports(data), CONDOR_PORT_SESSIONSTORAGE, default=False
+    )
+
 
 CONF_ESP_DEVICE_NAME = "esp_device_name"
 CONF_ESP_BRIDGE_ID = "esp_bridge_id"
+# ESP bridge entries keyed by the brush's identity (peer_identity) also keep
+# the address its bond is filed under. Events of a bridge that stops naming
+# the identity (older firmware, lost bond) still match through it.
+CONF_BOND_ADDRESS = "bond_address"
+# Identity reported for an entry still keyed by its bond address. The entry
+# switches to it at its next setup (see __init__._async_migrate_to_identity).
+CONF_PENDING_IDENTITY = "pending_identity"
 
 CONF_DEVICE_NAME = "device_name"
 CONF_AREA = "area"
@@ -735,11 +871,6 @@ DEFAULT_NOTIFY_THROTTLE = 500
 CONF_PIPELINED_READS = "pipelined_reads"
 DEFAULT_PIPELINED_READS = True
 MIN_NOTIFY_THROTTLE = 100
-
-# Direct BLE only: the scanner (by source MAC) a connect should go through
-# when it hears the brush, with every other scanner as a fallback. "auto"
-# leaves the choice to Home Assistant's RSSI ranking.
-CONF_PREFERRED_SCANNER = "preferred_scanner"
 MAX_NOTIFY_THROTTLE = 5000
 
 CONF_SENSOR_PRESSURE = "sensor_pressure"
@@ -751,5 +882,16 @@ DEFAULT_SENSOR_GYROSCOPE = False
 
 CONF_WARN_COUNTERFEIT = "warn_counterfeit_brushhead"
 DEFAULT_WARN_COUNTERFEIT = True
+
+# Direct BLE only: source of the one scanner connects go through; the connect
+# fails when it does not receive the brush. "auto" leaves the choice to HA.
+CONF_BLUETOOTH_ADAPTER = "bluetooth_adapter"
+BLUETOOTH_ADAPTER_AUTO = "auto"
+
+# Direct BLE only, and only while no fixed adapter is set above: the scanner
+# (by source MAC) a connect should go through when it hears the brush, with
+# every other scanner as a fallback. "auto" leaves the choice to Home
+# Assistant's RSSI ranking.
+CONF_PREFERRED_SCANNER = "preferred_scanner"
 # Seconds of active brushing before a missing/invalid serial raises an alert
 COUNTERFEIT_DETECTION_DELAY = 30

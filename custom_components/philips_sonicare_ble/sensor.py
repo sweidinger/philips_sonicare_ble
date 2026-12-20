@@ -18,9 +18,11 @@ from homeassistant.const import UnitOfTime, PERCENTAGE
 from homeassistant.util import dt as dt_util
 
 from .coordinator import PhilipsSonicareCoordinator
+from .transport import _scanner_name_by_source
 from homeassistant.components.bluetooth import async_last_service_info
 
 from .const import (
+    HANDLE_CLOCK_DATE_MIN,
     DOMAIN,
     HANDLE_STATES,
     BRUSHING_MODES,
@@ -31,13 +33,23 @@ from .const import (
     BRUSHHEAD_TYPE_FAMILY,
     CONF_TRANSPORT_TYPE,
     CONF_SERVICES,
+    CONF_BLUETOOTH_ADAPTER,
+    BLUETOOTH_ADAPTER_AUTO,
+    CONDOR_PORT_BRUSHHEAD,
+    CONDOR_PORT_SENSORDATA,
+    CONDOR_PORT_SESSIONSTORAGE,
+    condor_serves_port,
+    learned_condor_ports,
     TRANSPORT_ESP_BRIDGE,
+    TRANSPORT_MQTT_GATEWAY,
     SVC_BRUSHHEAD,
     SVC_CONDOR,
     SVC_STORAGE,
     SVC_SENSOR,
     SECTORS_PREMIUM,
     supports_stored_sessions,
+    condor_keeps_sessions,
+    uses_direct_session_read,
     number_of_sectors_for_model,
     current_sector,
     sector_sequence,
@@ -76,6 +88,23 @@ async def async_setup_entry(
     is_kids = model.upper().startswith("HX63")
     is_condor = SVC_CONDOR.lower() in services
 
+    # On Condor the service UUID says only that the handle speaks the
+    # protocol, not which ports it serves. Where a port list has been learned
+    # it decides; until then the service gate applies unchanged, so an entry
+    # that has never connected keeps the entities it already had.
+    condor_ports = learned_condor_ports(entry.data) if is_condor else None
+    serves_brushhead = condor_serves_port(
+        condor_ports, CONDOR_PORT_BRUSHHEAD, default=True
+    )
+    serves_sensordata = condor_serves_port(
+        condor_ports, CONDOR_PORT_SENSORDATA, default=True
+    )
+    # No Condor handle ever got these two, so an unlearned entry keeps not
+    # having them — this only ever adds.
+    serves_sessionstorage = condor_serves_port(
+        condor_ports, CONDOR_PORT_SESSIONSTORAGE, default=False
+    )
+
     entities: list[PhilipsSonicareEntity] = [
         # Toothbrush handle sensors
         SonicareBatterySensor(coordinator, entry),
@@ -101,9 +130,10 @@ async def async_setup_entry(
     #    (Issue #23).
     #  - Handle Time: on Classic this is a Uint32 operating-seconds counter;
     #    on Condor the same name is the handle's real-time clock (a wall-clock
-    #    timestamp), which this integration never sets — so it free-runs and
-    #    reads as an implausible multi-hundred-day "duration" (Issue #23).
-    #    Not a duration, not telemetry.
+    #    timestamp), which free-runs until something sets it and then reads
+    #    as an implausible multi-hundred-day "duration" (Issue #23). Where
+    #    the session history is kept, the integration sets it on connect;
+    #    either way it is not a duration, not telemetry.
     # Stale entities created by earlier versions on Condor devices are
     # cleaned up once by async_migrate_entry (config-entry minor_version 2).
     if not is_condor:
@@ -121,6 +151,14 @@ async def async_setup_entry(
             SonicareLatestSessionIdSensor(coordinator, entry),
             SonicareSessionCountSensor(coordinator, entry),
         ])
+    elif is_condor and serves_sessionstorage:
+        # The SessionStorage port carries LatestID and Count, and the adapter
+        # has always mapped both — they were unreachable only because the
+        # sensors were gated on a Classic service no Condor handle has.
+        entities.extend([
+            SonicareLatestSessionIdSensor(coordinator, entry),
+            SonicareSessionCountSensor(coordinator, entry),
+        ])
     elif supports_stored_sessions(model, services):
         # A Kids handle keeps the same session records without a storage
         # service to put them in, so the service is the wrong thing to ask
@@ -134,6 +172,20 @@ async def async_setup_entry(
             SonicareLastSessionSensor(coordinator, entry),
             SonicareLastSessionDurationSensor(coordinator, entry),
         ])
+        # The handle records pressure with each session only where it has a
+        # pressure sensor, and keeps it behind the selectable exchange only.
+        if SVC_SENSOR.lower() in services and not uses_direct_session_read(model):
+            entities.append(SonicareLastSessionHighPressureSensor(coordinator, entry))
+        entities.append(SonicareSessionHistorySensor(coordinator, entry))
+    elif is_condor and condor_keeps_sessions(entry.data):
+        # The same records, on the SessionStorage port.
+        entities.extend([
+            SonicareLastSessionSensor(coordinator, entry),
+            SonicareLastSessionDurationSensor(coordinator, entry),
+        ])
+        if serves_sensordata:
+            entities.append(SonicareLastSessionHighPressureSensor(coordinator, entry))
+        entities.append(SonicareSessionHistorySensor(coordinator, entry))
 
     # Sensor/IMU service sensors (pressure, temperature)
     if SVC_SENSOR.lower() in services:
@@ -142,7 +194,7 @@ async def async_setup_entry(
             SonicarePressureStateSensor(coordinator, entry),
             SonicareTemperatureSensor(coordinator, entry),
         ])
-    elif is_condor:
+    elif is_condor and serves_sensordata:
         # Condor exposes the same pressure-state and temperature telemetry
         # through the SensorData.b port, but not the raw pressure grams value
         # (its firmware streams the on-change state frame only), so the raw
@@ -173,7 +225,7 @@ async def async_setup_entry(
             SonicareBrushHeadTypeSensor(coordinator, entry),
             SonicareBrushHeadPayloadSensor(coordinator, entry),
         ])
-    elif SVC_CONDOR.lower() in services:
+    elif is_condor and serves_brushhead:
         entities.extend([
             SonicareBrushHeadWearSensor(coordinator, entry),
             SonicareBrushHeadSessionsSensor(coordinator, entry),
@@ -184,14 +236,19 @@ async def async_setup_entry(
             SonicareBrushHeadNfcVersionSensor(coordinator, entry),
         ])
 
-    # RSSI sensor (direct BLE only — ESP bridge has no advertisement RSSI)
-    if entry.data.get(CONF_TRANSPORT_TYPE) != TRANSPORT_ESP_BRIDGE:
+    # RSSI sensor (direct BLE only — a bridge or gateway has no
+    # advertisement RSSI here)
+    if entry.data.get(CONF_TRANSPORT_TYPE) not in (
+        TRANSPORT_ESP_BRIDGE, TRANSPORT_MQTT_GATEWAY,
+    ):
         entities.append(SonicareRssiSensor(coordinator, entry))
+        entities.append(SonicareAdapterSelectionSensor(coordinator, entry))
 
     # ESP bridge sub-device sensor (only for ESP transport)
     if entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_ESP_BRIDGE:
         entities.append(SonicareBridgeVersionSensor(coordinator, entry))
         entities.append(SonicareBridgeBuildSensor(coordinator, entry))
+        entities.append(SonicareBridgeChipSensor(coordinator, entry))
         entities.append(SonicareBridgeBootTimeSensor(coordinator, entry))
 
     async_add_entities(entities)
@@ -681,15 +738,30 @@ class SonicareLastSessionSensor(PhilipsSonicareEntity, SensorEntity):
             # is all there is, and saying so beats presenting it as the
             # session somebody just brushed.
             "superseded": bool(record.get("superseded")),
-            # How the state was arrived at, because the two ways differ in
-            # what they are worth: ``session_end`` was watched happening and
-            # is accurate to seconds, while ``handle_clock`` was worked out
-            # from the handle's own counter and lands within about a minute.
-            # There is no third value - a session that can be placed neither
-            # way is not filed at all, since this reading is a time and an
-            # invented one would be read as a real one.
+            # How the state was arrived at, because the ways differ in what
+            # they are worth: ``session_end`` was watched happening and
+            # ``handle_date`` is the date the handle stamped it with, both
+            # accurate to seconds; ``handle_clock`` was worked out from the
+            # handle's own counter and lands within about a minute. A session
+            # that can be placed no way at all is not filed, since this
+            # reading is a time and an invented one would be read as real.
             "time_source": record.get("time_source"),
+            # How long the session was brushed too hard, as the handle filed
+            # it. Left out rather than set to nothing where there is no
+            # reading: a missing reading read as zero would pass for a
+            # session brushed gently throughout.
+            **_pressure_seconds(record),
         }
+
+
+def _pressure_seconds(record: dict) -> dict:
+    """``pressure_seconds`` of a record, or nothing where it has no reading."""
+    pressure = record.get("pressure")
+    if isinstance(pressure, dict):
+        seconds = pressure.get("too_high_seconds")
+        if isinstance(seconds, (int, float)):
+            return {"pressure_seconds": seconds}
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +789,60 @@ class SonicareLastSessionDurationSensor(PhilipsSonicareEntity, SensorEntity):
         if not self.coordinator.data:
             return None
         return (self.coordinator.data.get("last_session") or {}).get("duration")
+
+
+# ---------------------------------------------------------------------------
+# Last Session High Pressure Time
+# ---------------------------------------------------------------------------
+class SonicareLastSessionHighPressureSensor(PhilipsSonicareEntity, SensorEntity):
+    """How long the most recent stored session was brushed too hard.
+
+    From what the handle filed beside the session rather than the live
+    stream, so it is there whether or not anybody was connected while
+    brushing. Its own reading rather than only an attribute, so that it can
+    be plotted per session.
+    """
+
+    _attr_translation_key = "last_session_high_pressure"
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:arrow-collapse-down"
+    _data_key = "last_session"
+
+    def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._device_id}_last_session_high_pressure"
+
+    def _recording(self) -> dict | None:
+        if not self.coordinator.data:
+            return None
+        record = self.coordinator.data.get("last_session") or {}
+        pressure = record.get("pressure") or {}
+        # No reading is no reading, not a reading of zero.
+        if "too_high_seconds" not in pressure:
+            return None
+        return pressure
+
+    @property
+    def native_value(self) -> float | None:
+        pressure = self._recording()
+        return pressure["too_high_seconds"] if pressure else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        pressure = self._recording()
+        if not pressure:
+            return None
+        record = self.coordinator.data.get("last_session") or {}
+        return {
+            # Which session the reading belongs to, and when it began, so a
+            # chart can place it on the session rather than on the moment
+            # the reading arrived.
+            "session_id": record.get("session_id"),
+            "started_at": record.get("started_at"),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -759,11 +885,20 @@ class SonicareMotorRuntimeSensor(PhilipsSonicareEntity, SensorEntity):
         super().__init__(coordinator, entry)
         self._attr_unique_id = f"{self._device_id}_motor_runtime"
 
+    # Ten years of brushing come to a few million seconds. Some handles read
+    # a count that jumped by a date in Unix seconds (seen on an HX9992 at
+    # 1.79e9) and has counted on from there: no runtime can be read from it,
+    # and its jump would spoil the long-term statistics.
+    PLAUSIBLE_MAX_S = 1_000_000_000
+
     @property
     def native_value(self) -> int | None:
         if not self.coordinator.data:
             return None
-        return self.coordinator.data.get("motor_runtime")
+        value = self.coordinator.data.get("motor_runtime")
+        if isinstance(value, (int, float)) and value >= self.PLAUSIBLE_MAX_S:
+            return None
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +1210,9 @@ class SonicareLastSeenSensor(PhilipsConnectionEntity, SensorEntity):
 # ---------------------------------------------------------------------------
 # Activity (composite state derived from handle_state + brushing_state)
 # ---------------------------------------------------------------------------
-_ACTIVITY_STATES = ["initializing", "off", "standby", "brushing", "paused", "charging"]
+_ACTIVITY_STATES = [
+    "initializing", "off", "standby", "brushing", "paused", "charging", "syncing",
+]
 
 _ACTIVITY_ICONS = {
     "initializing": "mdi:loading",
@@ -1084,6 +1221,7 @@ _ACTIVITY_ICONS = {
     "brushing": "mdi:toothbrush-electric",
     "paused": "mdi:pause-circle-outline",
     "charging": "mdi:battery-charging-outline",
+    "syncing": "mdi:sync",
 }
 
 
@@ -1118,6 +1256,10 @@ class SonicareActivitySensor(PhilipsSonicareEntity, SensorEntity):
             return "brushing"
         if brushing == "pause":
             return "paused"
+        # Stored sessions being fetched: the handle is awake for that, not
+        # for anybody holding it.
+        if self.coordinator.sync_progress:
+            return "syncing"
         if handle == "charge":
             return "charging"
         if handle == "standby":
@@ -1217,16 +1359,69 @@ class SonicarePressureStateSensor(PhilipsSonicareEntity, SensorEntity):
 
 
 # ---------------------------------------------------------------------------
-# Handle Time (total operating time since manufacture)
+# Session history
+# ---------------------------------------------------------------------------
+class SonicareSessionHistorySensor(PhilipsSonicareEntity, SensorEntity):
+    """The sessions collected from the handle's store.
+
+    The state is how many are held, with a start or without - so it climbs
+    with every one fetched and ends at the count the handle reports; how
+    many of them have no start is in ``undated``. The newest with a start
+    are listed in ``sessions``, newest first. The list is not recorded: it
+    changes with every session and the recorder would keep a copy each time.
+    """
+
+    _attr_translation_key = "session_history"
+    _attr_icon = "mdi:history"
+    _attr_state_class = SensorStateClass.TOTAL
+    _unrecorded_attributes = frozenset({"sessions", "fetching"})
+
+    def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._device_id}_session_history"
+
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.history.sessions)
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        history = self.coordinator.history
+        return {
+            "sessions": history.recent(),
+            "undated": len(history.sessions) - sum(
+                1 for v in history.sessions.values() if v.get("started_at")
+            ),
+            **self._sync_attributes(),
+        }
+
+    def _sync_attributes(self) -> dict:
+        """Progress of fetching stored sessions, while that runs."""
+        progress = self.coordinator.sync_progress
+        if not progress:
+            return {"syncing": False,
+                    "fetching": bool(getattr(self.coordinator, "fetching_quietly", False))}
+        return {
+            "syncing": True,
+            "sync_done": progress["done"],
+            "sync_total": progress["total"],
+            "sync_started": progress["started"],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Handle clock
 # ---------------------------------------------------------------------------
 class SonicareHandleTimeSensor(PhilipsSonicareEntity, SensorEntity):
-    """Total handle operating time in seconds."""
+    """The time on the handle's clock, where it is set to the date.
+
+    The integration sets it on connect, so this mostly reads the moment of
+    the last connect. A clock still counting from zero - never set, or reset
+    by a flat battery - has no date to show, and reads as unknown.
+    """
 
     _attr_translation_key = "handle_time"
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_device_class = SensorDeviceClass.DURATION
-    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
-    _attr_suggested_display_precision = 0
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:clock-outline"
     _data_key = "handle_time"
@@ -1236,10 +1431,13 @@ class SonicareHandleTimeSensor(PhilipsSonicareEntity, SensorEntity):
         self._attr_unique_id = f"{self._device_id}_handle_time"
 
     @property
-    def native_value(self) -> int | None:
+    def native_value(self) -> datetime | None:
         if not self.coordinator.data:
             return None
-        return self.coordinator.data.get("handle_time")
+        value = self.coordinator.data.get("handle_time")
+        if not isinstance(value, int) or value < HANDLE_CLOCK_DATE_MIN:
+            return None
+        return datetime.fromtimestamp(value, timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -1288,10 +1486,16 @@ class SonicareAdapterSensor(PhilipsConnectionEntity, SensorEntity):
     def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
         self._attr_unique_id = f"{self._device_id}_adapter"
+        self._fixed_source = entry.options.get(CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO)
 
     @property
     def native_value(self) -> str | None:
-        return self.coordinator.transport.connection_path
+        path = self.coordinator.transport.connection_path
+        if path or self._fixed_source == BLUETOOTH_ADAPTER_AUTO:
+            return path
+        # A fixed adapter is the only path there can be, so name it even
+        # while the toothbrush is asleep.
+        return _scanner_name_by_source(self.hass, self._fixed_source) or self._fixed_source
 
 
 class SonicareAdapterTypeSensor(PhilipsConnectionEntity, SensorEntity):
@@ -1306,7 +1510,7 @@ class SonicareAdapterTypeSensor(PhilipsConnectionEntity, SensorEntity):
     _attr_translation_key = "adapter_type"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["direct_ble", "esp_bridge", "stock_proxy", "unknown"]
+    _attr_options = ["direct_ble", "esp_bridge", "stock_proxy", "mqtt_gateway", "unknown"]
     _attr_icon = "mdi:transit-connection-variant"
 
     def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
@@ -1316,6 +1520,37 @@ class SonicareAdapterTypeSensor(PhilipsConnectionEntity, SensorEntity):
     @property
     def native_value(self) -> str:
         return self.coordinator.adapter_type
+
+
+class SonicareAdapterSelectionSensor(PhilipsConnectionEntity, SensorEntity):
+    """Whether Home Assistant picks the adapter or the option fixes one.
+
+    Direct BLE only. Changing the option reloads the entry, so reading
+    the options here is always current.
+    """
+
+    _attr_translation_key = "adapter_selection"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["automatic", "fixed"]
+    _attr_icon = "mdi:bluetooth-settings"
+
+    def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._device_id}_adapter_selection"
+        self._source = entry.options.get(CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO)
+
+    @property
+    def native_value(self) -> str:
+        return "automatic" if self._source == BLUETOOTH_ADAPTER_AUTO else "fixed"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        if self._source == BLUETOOTH_ADAPTER_AUTO:
+            return None
+        # The name is only known while the scanner is registered.
+        name = _scanner_name_by_source(self.hass, self._source)
+        return {"fixed_adapter": name or self._source, "source": self._source}
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +1614,51 @@ class SonicareBridgeBuildSensor(PhilipsConnectionEntity, SensorEntity):
         if idf := getattr(transport, "idf_version", None):
             attrs["idf_version"] = idf
         return attrs or None
+
+
+# ---------------------------------------------------------------------------
+# ESP Bridge Chip (on bridge sub-device)
+# ---------------------------------------------------------------------------
+class SonicareBridgeChipSensor(PhilipsConnectionEntity, SensorEntity):
+    """Chip of the bridge and where it resolves rotating addresses.
+
+    Chips other than the classic ESP32 resolve rotating addresses in the
+    Bluetooth controller unless the firmware is built with
+    -DCONFIG_BT_BLE_RPA_SUPPORTED=0 (see the rotating-address known issue).
+    Reported by bridge firmware >= 1.14.2; stays unknown on older firmware.
+    """
+
+    _attr_translation_key = "bridge_chip"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:chip"
+
+    def __init__(self, coordinator: PhilipsSonicareCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._device_id}_bridge_chip"
+
+    @property
+    def native_value(self) -> str | None:
+        chip = getattr(self.coordinator.transport, "chip", None)
+        if not chip:
+            return None
+        # "esp32s3" → "ESP32-S3", "esp32" stays "ESP32".
+        name = chip.upper()
+        if name.startswith("ESP32") and len(name) > 5:
+            name = f"ESP32-{name[5:]}"
+        return name
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        addr_res = getattr(self.coordinator.transport, "addr_res", None)
+        if not addr_res:
+            return None
+        return {
+            "address_resolution": {
+                "host": "host",
+                "ctrl": "controller",
+                "ctrl_priv": "controller_privacy",
+            }.get(addr_res, addr_res)
+        }
 
 
 # ---------------------------------------------------------------------------

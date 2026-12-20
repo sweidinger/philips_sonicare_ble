@@ -31,6 +31,9 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# The only pressure state Condor reports besides ok.
+_PRESSURE_TOO_HIGH = 2
+
 _PortMapper = Callable[[dict[str, Any], dict[str, Any]], None]
 
 
@@ -40,19 +43,20 @@ def map_sensor_frame(body: bytes) -> dict[str, Any]:
     The frame type is a little-endian u16 at offset 0 and the tail is
     type-specific:
 
-    * **Pressure** (type 1): a 7-byte frame carries a raw value at bytes 4-5
-      (little-endian grams) and the state at byte 6; the shorter on-change
-      frame most Condor firmwares actually send carries only the state at
-      byte 4 and no value. Frames below 5 bytes are counter-only heartbeats
-      and map to nothing.
+    * **Pressure** (type 1): sent on change only. A 5-byte frame with
+      state ``2`` at byte 4 marks the start of over-pressure, the next one
+      with state ``0`` marks its end. A 3-byte frame is that end frame with
+      its trailing zeros stripped and also reads as ok. A 7-byte frame
+      would carry a raw value at bytes 4-5 (little-endian grams) and the
+      state at byte 6.
     * **Temperature** (type 2): degrees Celsius as a signed byte at offset 5.
       Byte 4 is a ``/256`` fraction that truncates to zero, so byte 5 is the
       whole value.
     * **IMU** (type 4): not surfaced — the pressure-only Condor models expose
       no gyroscope, and the stream is high-rate telemetry, not a HA sensor.
 
-    ``pressure_state`` reuses ``PRESSURE_ALARM_STATES``: value ``2`` is the
-    over-pressure ("too hard") signal, everything else reads as ok.
+    Only state ``2`` is over-pressure ("too hard"); every other state reads
+    as ok. Condor has no "optimal" state.
     """
     if len(body) < 2:
         return {}
@@ -64,10 +68,14 @@ def map_sensor_frame(body: bytes) -> dict[str, Any]:
             state = body[6]
         elif len(body) >= 5:
             state = body[4]
+        elif len(body) == 3:
+            # An end frame (state 0) that lost its trailing zeros.
+            state = 0
         else:
             return {}
-        out["pressure_alarm"] = state
-        out["pressure_state"] = PRESSURE_ALARM_STATES.get(state)
+        over = state == _PRESSURE_TOO_HIGH
+        out["pressure_alarm"] = _PRESSURE_TOO_HIGH if over else 0
+        out["pressure_state"] = PRESSURE_ALARM_STATES[out["pressure_alarm"]]
     elif frame_type == SENSOR_FRAME_TEMPERATURE:
         if len(body) >= 6:
             out["temperature"] = int.from_bytes(body[5:6], "little", signed=True)
@@ -110,6 +118,16 @@ def resolve_brushing_mode(
         return None
     routine_id = routine_ids[mode_pos]
     return routine_id, CONDOR_BRUSHING_MODES.get(routine_id)
+
+
+def known_ports() -> frozenset[str]:
+    """The port names this integration can read something out of.
+
+    Everything else a handle enumerates is plumbing it never asks about —
+    listing those would pad the setup dialog with names that mean nothing to
+    the person reading it.
+    """
+    return frozenset(_PORT_MAPPERS)
 
 
 def map_port_props(port: str, props: dict[str, Any]) -> dict[str, Any]:
@@ -253,8 +271,34 @@ def _map_firmware(props: dict[str, Any], out: dict[str, Any]) -> None:
         out["firmware"] = v
 
 
+def _map_device(props: dict[str, Any], out: dict[str, Any]) -> None:
+    """Product 1 / ``device`` — the handle's own identity.
+
+    Where a handle carries this port it is the better model source: the
+    ``firmware`` port answers with whatever name the product goes by, which
+    on some handles is the marketing name rather than the type number
+    (``Sonicare4Kids`` where ``modelid`` says ``HX6600``). ``type`` is the
+    same string on every handle seen so far and stands in should ``modelid``
+    ever be missing.
+
+    Not every Condor handle has this port — an HX742X enumerates no ``device``
+    at all, which is why the ``firmware`` mapping stays as it is.
+    """
+    if v := (props.get("modelid") or props.get("type")):
+        out["model_number"] = v
+    if v := props.get("serial"):
+        out["serial_number"] = v
+
+
+# The port whose values win when two ports describe the same field. Applied
+# after every other port, so the merge order of the enumeration cannot decide
+# which model name ends up on the device page.
+IDENTITY_PORT = "device"
+
+
 _PORT_MAPPERS: dict[str, _PortMapper] = {
     "firmware": _map_firmware,
+    IDENTITY_PORT: _map_device,
     "Sonicare": _map_sonicare,
     "RoutineStatus": _map_routine_status,
     "Battery": _map_battery,

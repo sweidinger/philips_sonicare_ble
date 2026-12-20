@@ -20,8 +20,8 @@ write_characteristic:
       required: true
       selector:
         text:
-    data:
-      name: Data
+    value:
+      name: Value
       description: Hex data to write (e.g. "01" or "0100").
       required: true
       selector:
@@ -42,27 +42,193 @@ force_wake:
       selector:
         text:
 
-resync_sessions:
-  name: Re-fetch stored sessions
+capture_gatt:
+  name: Capture GATT table
   description: >
-    Fetch the sessions stored on the handle again, from the given session
-    number up to the newest, and announce each as a
-    philips_sonicare_ble_session event (backfill true). Runs at once when
-    the handle is connected, otherwise on its next connect.
+    Captures the brush's full GATT table (services, characteristics,
+    properties, handles) and the value of every readable characteristic.
+    Works over direct Bluetooth, a Bluetooth proxy and the ESP bridge;
+    through the bridge, handles need bridge firmware 1.16.0 or newer.
+    MAC address, serial number, system ID and brush head serial are replaced,
+    also where they turn up in other values; stored usage data (session
+    history, counters) stays in. It also reads characteristics the
+    integration does not use. The result is returned and saved as a JSON
+    file in the Home Assistant config folder, ready to attach to a GitHub
+    issue. On a brush that is not paired, a characteristic that needs
+    encryption can make the bridge start pairing.
   fields:
-    from_session_id:
-      name: From session number
-      description: First session to fetch again (see the "latest session id" sensor).
-      required: true
-      example: 932
+    entry_id:
+      name: Config entry ID
+      description: >
+        Optional. Without it, the first entry is used, a connected one
+        first; the response names the entry it used.
+      required: false
       selector:
-        number:
-          min: 0
-          max: 65535
-          mode: box
+        text:
+
+set_clock_basis:
+  name: Set clock basis
+  description: >
+    Dates stored sessions that are kept without a start because the brush's
+    clock was set to the date before this integration read it. Give one
+    reading of the brush's clock from before it was set, the time it was
+    read, and the newest session filed by then. Sessions up to that one
+    whose stamps lie below the reading are dated by it; starts already known
+    are not changed.
+  fields:
     entry_id:
       name: Config entry ID
       description: Optional — only needed when more than one Sonicare entry exists.
       required: false
       selector:
         text:
+    clock:
+      name: Clock reading
+      description: The brush's clock as read, in seconds (below 1500000000).
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 1499999999
+          mode: box
+    read_at:
+      name: Read at
+      description: When that reading was taken.
+      required: true
+      selector:
+        datetime:
+    up_to_session:
+      name: Up to session
+      description: The newest session id filed at the time of the reading.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 65535
+          mode: box
+
+set_date_skew:
+  name: Set date skew
+  description: >
+    Corrects the starts of stored sessions that were stamped while the
+    brush's clock was set to the date but off by a fixed amount (for
+    example an hour behind) and was set right again before this
+    integration could notice. Sessions from the first to the last one whose
+    start was taken from the brush's date are moved by the offset, once; a
+    range that overlaps one already corrected is refused.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional — only needed when more than one Sonicare entry exists.
+      required: false
+      selector:
+        text:
+    offset:
+      name: Offset
+      description: Seconds to add to each start (3600 for a clock an hour behind).
+      required: true
+      selector:
+        number:
+          min: -86400
+          max: 86400
+          mode: box
+    first_session:
+      name: First session
+      description: The first session id stamped on the clock set wrong.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 65535
+          mode: box
+    last_session:
+      name: Last session
+      description: The last session id stamped on the clock set wrong.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 65535
+          mode: box
+
+estimate_run:
+  name: Estimate run
+  description: >
+    Dates one run of stored sessions that cannot be placed by any reading:
+    sessions stamped on a clock that restarted from zero (a flat battery)
+    and was never read. Give the run's first and last session and when the
+    first one began, worked out from elsewhere. Every session of the run
+    without a start is placed by its distance from the first and marked as
+    estimated; starts already known are not changed. Refused where the
+    sessions are not one run of the clock, or would overlap the dated
+    sessions around them.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Optional — only needed when more than one Sonicare entry exists.
+      required: false
+      selector:
+        text:
+    first_session:
+      name: First session
+      description: The first session id of the run.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 65535
+          mode: box
+    last_session:
+      name: Last session
+      description: The last session id of the run.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 65535
+          mode: box
+    started_at:
+      name: Started at
+      description: When the first session of the run began.
+      required: true
+      selector:
+        datetime:
+
+get_sessions:
+  name: Get sessions
+  description: >
+    Returns the brushing sessions kept in the session history, oldest
+    first: start, duration, routine length, mode, intensity and, where the
+    brush recorded it, the seconds brushed too hard. Only sessions with a
+    known start are returned. The Session History sensor lists the newest
+    30; this returns all of them, or those within a time range.
+  fields:
+    entity_id:
+      name: Entity
+      description: >
+        Optional — any entity of the brush, such as its Session History
+        sensor. Needed when more than one Sonicare entry exists: without it
+        or the config entry ID the answer is "ambiguous" and empty. Use
+        this or the config entry ID, not both.
+      required: false
+      selector:
+        entity:
+          integration: philips_sonicare_ble
+    entry_id:
+      name: Config entry ID
+      description: Optional — only needed when more than one Sonicare entry exists.
+      required: false
+      selector:
+        text:
+    start:
+      name: Start
+      description: Optional. Only sessions that started at or after this time.
+      required: false
+      selector:
+        datetime:
+    end:
+      name: End
+      description: Optional. Only sessions that started before this time.
+      required: false
+      selector:
+        datetime:

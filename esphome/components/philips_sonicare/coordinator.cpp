@@ -2,8 +2,18 @@
 #include "bridge.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
+// ESPHome 2026.5 moved the heap-allocating helpers (format_hex, ...) to
+// alloc_helpers.h; helpers.h stops re-exporting them in 2026.11.
+#if __has_include("esphome/core/alloc_helpers.h")
+#include "esphome/core/alloc_helpers.h"
+#endif
 #include "esphome/core/version.h"
 #include "esp_system.h"
+#include "esp_bt_main.h"
+#include "sdkconfig.h"
+#include "soc/soc_caps.h"
+
+#include <cstring>
 
 namespace espbt = esphome::esp32_ble_tracker;
 
@@ -34,10 +44,43 @@ static espbt::ESPBTUUID parse_uuid(const std::string &uuid_str) {
 }
 
 // Parse "AA:BB:CC:DD:EE:FF" into a 6-byte BDA. Returns true on success.
-// File-scope helper so unpair() can use the persistent identity_address_ string
+// File-scope helper so unpair() can use the persistent bond_address_ string
 // as the source of truth instead of parent_->get_remote_bda() (unreliable
 // during teardown — zero when not connected, stale when disconnect already
 // in flight).
+// Whether Bluedroid hands address resolution to a resolving list in the
+// controller. It does on every chip but the original ESP32 (ESP-IDF 5.1+ hides
+// the Kconfig option there); -DCONFIG_BT_BLE_RPA_SUPPORTED=0 moves it back to
+// the host, as on the original ESP32.
+#if defined(CONFIG_BT_BLE_RPA_SUPPORTED)
+#define SONICARE_CONTROLLER_RPA_LIST CONFIG_BT_BLE_RPA_SUPPORTED
+#elif defined(SOC_BLE_DEVICE_PRIVACY_SUPPORTED) && SOC_BLE_DEVICE_PRIVACY_SUPPORTED
+#define SONICARE_CONTROLLER_RPA_LIST 1
+#else
+#define SONICARE_CONTROLLER_RPA_LIST 0
+#endif
+
+// "host": the host resolves rotating peer addresses and connects to the
+// current one. "ctrl": the controller resolves them, which it only does with
+// local privacy on — a brush bonded under a rotating address will not
+// reconnect (esphome/KNOWN_ISSUES.md). "ctrl_priv": local privacy is on.
+static const char *address_resolution_mode() {
+#if SONICARE_CONTROLLER_RPA_LIST
+  esp_bd_addr_t own_addr;
+  uint8_t own_type = BLE_ADDR_TYPE_PUBLIC;
+  if (esp_ble_gap_get_local_used_addr(own_addr, &own_type) == ESP_OK &&
+      own_type != BLE_ADDR_TYPE_PUBLIC)
+    return "ctrl_priv";
+  return "ctrl";
+#else
+  return "host";
+#endif
+}
+
+static const char *const ROTATING_ADDRESS_ISSUE_URL =
+    "https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md"
+    "#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips";
+
 static bool parse_mac_to_bda(const std::string &mac, uint8_t out[6]) {
   if (mac.length() != 17)
     return false;
@@ -128,23 +171,27 @@ void SonicareCoordinator::apply_smp_params_() {
 }
 
 void SonicareCoordinator::refresh_bond_status_() {
-  // Look up identity_address_ in the ESP-IDF bond NVS. The bond list is
+  // Look up bond_address_ in the ESP-IDF bond NVS. The bond list is
   // GLOBAL across all BLE clients on this chip; we must filter to bonds
   // whose bd_addr matches *our* identity, otherwise a sibling brush's
   // bond would falsely flip peer_is_bonded_ to true.
   this->peer_is_bonded_ = false;
-  if (this->identity_address_.empty())
+  if (this->bond_address_.empty()) {
+    this->peer_identity_.clear();
     return;
+  }
   uint8_t our_bda[6] = {0};
-  if (!parse_mac_to_bda(this->identity_address_, our_bda)) {
+  if (!parse_mac_to_bda(this->bond_address_, our_bda)) {
     ESP_LOGW(this->log_tag_.c_str(),
              "Cannot parse identity '%s' for bond lookup",
-             this->identity_address_.c_str());
+             this->bond_address_.c_str());
     return;
   }
   int total = esp_ble_get_bond_device_num();
-  if (total <= 0)
+  if (total <= 0) {
+    this->peer_identity_.clear();
     return;
+  }
   auto *list = (esp_ble_bond_dev_t *) malloc(sizeof(esp_ble_bond_dev_t) * total);
   if (list == nullptr)
     return;
@@ -153,17 +200,69 @@ void SonicareCoordinator::refresh_bond_status_() {
     for (int i = 0; i < total; i++) {
       if (memcmp(list[i].bd_addr, our_bda, 6) == 0) {
         this->peer_is_bonded_ = true;
+        this->update_peer_identity_(list[i]);
         break;
       }
     }
   }
   free(list);
-  ESP_LOGD(this->log_tag_.c_str(), "Bond status for %s: %s",
-           this->identity_address_.c_str(),
-           this->peer_is_bonded_ ? "bonded" : "not bonded");
+  if (!this->peer_is_bonded_)
+    this->peer_identity_.clear();
+  ESP_LOGD(this->log_tag_.c_str(), "Bond status for %s: %s (identity %s)",
+           this->bond_address_.c_str(),
+           this->peer_is_bonded_ ? "bonded" : "not bonded",
+           this->peer_identity_or_bond_().c_str());
+}
+
+void SonicareCoordinator::update_peer_identity_(const esp_ble_bond_dev_t &bond) {
+  // The identity a brush distributes during pairing is its public or static
+  // random address. Bluedroid keeps it next to the bond, which is filed under
+  // whatever address the brush used at that moment. A zero address, or one
+  // that is itself a resolvable private address (top bits 01), is no stable
+  // identity — fall back to the bond address then.
+  const auto &pid = bond.bond_key.pid_key;
+  static const uint8_t ZERO[6] = {0};
+  bool usable = (bond.bond_key.key_mask & ESP_BLE_ID_KEY_MASK) &&
+                memcmp(pid.static_addr, ZERO, 6) != 0 &&
+                (pid.addr_type == BLE_ADDR_TYPE_PUBLIC ||
+                 (pid.static_addr[0] & 0xC0) == 0xC0);
+  if (!usable) {
+    this->peer_identity_.clear();
+    return;
+  }
+  char identity[18];
+  snprintf(identity, sizeof(identity), "%02X:%02X:%02X:%02X:%02X:%02X",
+           pid.static_addr[0], pid.static_addr[1], pid.static_addr[2],
+           pid.static_addr[3], pid.static_addr[4], pid.static_addr[5]);
+  if (this->peer_identity_ != identity) {
+    this->peer_identity_ = identity;
+    if (this->peer_identity_ != this->bond_address_)
+      ESP_LOGI(this->log_tag_.c_str(), "Bond identity %s (bond address %s)",
+               identity, this->bond_address_.c_str());
+  }
+}
+
+void SonicareCoordinator::add_peer_identity(
+    std::map<std::string, std::string> &data) const {
+  if (this->peer_identity_.empty() || this->peer_identity_ == this->bond_address_)
+    return;
+  // Only events about this slot's brush — ble_unpair_mac replies name
+  // whatever bond they removed in mac.
+  auto mac = data.find("mac");
+  if (mac == data.end() || mac->second != this->bond_address_)
+    return;
+  data.emplace("peer_identity", this->peer_identity_);
 }
 
 void SonicareCoordinator::on_loop(uint32_t now_ms) {
+  // Right after boot nothing has looked the bond up yet. Do it once the
+  // stack is up, so heartbeats before the brush first connects already
+  // name its identity.
+  if (!this->bond_identity_loaded_ && !this->bond_address_.empty() &&
+      esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
+    this->bond_identity_loaded_ = true;
+    this->refresh_bond_status_();
+  }
   // ATT watchdog: an in-flight operation whose completion event never
   // arrives (Bluedroid response loss, SMP handshake that never completes,
   // …) would otherwise hold the ATT slot forever — and since the
@@ -257,7 +356,7 @@ void SonicareCoordinator::on_loop(uint32_t now_ms) {
     // Emit pair_complete anyway so HA can finish the config flow — marked
     // post_auth_no_probe so HA knows model/ble_name aren't filled and may
     // need a follow-up ble_get_info.
-    if (had_auth && !this->identity_address_.empty()) {
+    if (had_auth && !this->bond_address_.empty()) {
       ESP_LOGW(this->log_tag_.c_str(), "Pair-mode timed out after AUTH_CMPL — emitting pair_complete anyway");
       // Mode-B auto-discovery just persisted an identity → flip to "nvs".
       // YAML-pinned identities never pass through "none", so the guard is
@@ -266,7 +365,8 @@ void SonicareCoordinator::on_loop(uint32_t now_ms) {
         this->identity_source_ = IDENTITY_SOURCE_NVS;
       }
       this->emit_status_("pair_complete", {
-          {"identity_address", this->identity_address_},
+          {"identity_address", this->bond_address_},
+          {"peer_identity", this->peer_identity_or_bond_()},
           {"identity_source", this->identity_source_},
           {"bonding", "bonded"},
           {"note", "post_auth_no_probe"},
@@ -439,12 +539,12 @@ void SonicareCoordinator::set_pair_mac(const std::string &mac,
 }
 
 void SonicareCoordinator::unpair() {
-  std::string previous_mac = this->identity_address_;
+  std::string previous_mac = this->bond_address_;
   ESP_LOGW(this->log_tag_.c_str(),
            "Unpair requested — removing bond and clearing identity (was: %s)",
            previous_mac.empty() ? "<none>" : previous_mac.c_str());
 
-  // Parse identity_address_ once — used for both the targeted remove and the
+  // Parse bond_address_ once — used for both the targeted remove and the
   // safety-net sweep. The ESP NVS bond list is GLOBAL across all BLE clients
   // on this chip (other philips_sonicare bridges, philips_shaver, etc.), so
   // every bond touch MUST filter to bonds that match THIS brush's identity.
@@ -477,7 +577,7 @@ void SonicareCoordinator::unpair() {
   }
 
   // Step 3: safety-net sweep — ONLY entries whose BDA matches our identity.
-  // Catches edge cases where identity_address_ was stored in a slightly
+  // Catches edge cases where bond_address_ was stored in a slightly
   // different format than what the bond list returns. Other bonds on the
   // same ESP must stay intact.
   if (bda_valid) {
@@ -510,7 +610,8 @@ void SonicareCoordinator::unpair() {
   // Worker wipes NVS-persisted identity + resets uuid_scan_mode_.
   if (this->unpair_cb_)
     this->unpair_cb_();
-  this->identity_address_.clear();
+  this->bond_address_.clear();
+  this->peer_identity_.clear();
   this->peer_is_bonded_ = false;
   // NVS-backed identity is gone → bridge is now unpaired. YAML-pinned
   // identity stays "yaml" because the YAML config will re-apply at the
@@ -577,8 +678,10 @@ void SonicareCoordinator::remove_bond_by_mac(const std::string &mac) {
   if (!parse_mac_to_bda(mac, bda)) {
     ESP_LOGW(this->log_tag_.c_str(),
              "unpair_mac: cannot parse MAC '%s' — ignoring", mac.c_str());
+    // emit_status_ sets `mac` to this slot's brush, so the MAC the caller
+    // asked about travels in its own field.
     this->emit_status_("bond_removal_failed",
-                       {{"mac", mac}, {"reason", "bad_mac"}});
+                       {{"requested_mac", mac}, {"reason", "bad_mac"}});
     return;
   }
 
@@ -621,7 +724,7 @@ void SonicareCoordinator::remove_bond_by_mac(const std::string &mac) {
   // Distinct status from the slot-unpair `unpaired` event so the config
   // flow's slot-unpair listener never mistakes this manual call for its own.
   this->emit_status_(removed ? "bond_removed" : "bond_not_found",
-                     {{"mac", mac}});
+                     {{"requested_mac", mac}});
 }
 
 std::string SonicareCoordinator::get_device_mac() {
@@ -949,7 +1052,7 @@ void SonicareCoordinator::on_gattc_event(esp_gattc_cb_event_t event,
             snprintf(identity_str, sizeof(identity_str),
                      "%02X:%02X:%02X:%02X:%02X:%02X",
                      bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
-            this->identity_address_ = identity_str;
+            this->bond_address_ = identity_str;
             this->pair_mode_active_ = false;
             this->pair_mode_until_ms_ = 0;
             this->target_mac_.clear();
@@ -965,8 +1068,12 @@ void SonicareCoordinator::on_gattc_event(esp_gattc_cb_event_t event,
             if (this->identity_source_ == IDENTITY_SOURCE_NONE) {
               this->identity_source_ = IDENTITY_SOURCE_NVS;
             }
+            // Open-GATT brushes have no bond and keep their bond-address
+            // fallback; a bonded one gets the identity from its bond.
+            this->refresh_bond_status_();
             std::map<std::string, std::string> extra = {
-                {"identity_address", this->identity_address_},
+                {"identity_address", this->bond_address_},
+                {"peer_identity", this->peer_identity_or_bond_()},
                 {"identity_source", this->identity_source_},
                 {"bonding", is_bonded ? "bonded" : "open_gatt"},
             };
@@ -1328,11 +1435,31 @@ void SonicareCoordinator::on_gap_event(esp_gap_ble_cb_event_t event,
                  auth.bd_addr[0], auth.bd_addr[1], auth.bd_addr[2],
                  auth.bd_addr[3], auth.bd_addr[4], auth.bd_addr[5],
                  auth.auth_mode);
+        // A bond under a resolvable private address (top bits 01) only
+        // reconnects if something follows the brush's next address.
+        const char *resolution = address_resolution_mode();
+        bool rotating = auth.addr_type == BLE_ADDR_TYPE_RANDOM &&
+                        (auth.bd_addr[0] & 0xC0) == 0x40;
+        if (rotating && strcmp(resolution, "ctrl") == 0) {
+          ESP_LOGE(this->log_tag_.c_str(),
+                   "Bonded under a rotating address on %s, which resolves "
+                   "addresses in the controller — this brush will not "
+                   "reconnect after this session. Add "
+                   "-DCONFIG_BT_BLE_RPA_SUPPORTED=0 under esphome: build_flags "
+                   "and reflash; the pairing stays valid. See %s",
+                   CONFIG_IDF_TARGET, ROTATING_ADDRESS_ISSUE_URL);
+        } else if (this->pair_mode_active_ &&
+                   strcmp(resolution, "ctrl_priv") == 0) {
+          ESP_LOGW(this->log_tag_.c_str(),
+                   "Local privacy is on: the controller only learns this new "
+                   "pairing at the next start, so restart the bridge once "
+                   "before the brush reconnects");
+        }
         this->auth_completed_ = true;
         this->rapid_disconnect_count_ = 0;
         this->auth_fail_count_ = 0;
         // Fresh bond just landed in NVS — re-read so subsequent writes use
-        // AUTH_REQ_NO_MITM. identity_address_ may still be empty on a brand-
+        // AUTH_REQ_NO_MITM. bond_address_ may still be empty on a brand-
         // new pair (set a few lines below); the second refresh after assignment
         // handles that case.
         this->refresh_bond_status_();
@@ -1348,8 +1475,8 @@ void SonicareCoordinator::on_gap_event(esp_gap_ble_cb_event_t event,
                    "%02X:%02X:%02X:%02X:%02X:%02X",
                    auth.bd_addr[0], auth.bd_addr[1], auth.bd_addr[2],
                    auth.bd_addr[3], auth.bd_addr[4], auth.bd_addr[5]);
-          this->identity_address_ = identity_str;
-          // Re-check now that identity_address_ is populated — the earlier
+          this->bond_address_ = identity_str;
+          // Re-check now that bond_address_ is populated — the earlier
           // refresh ran before assignment (fresh-pair case had no identity yet).
           this->refresh_bond_status_();
           this->pair_mode_active_ = false;
@@ -1362,10 +1489,13 @@ void SonicareCoordinator::on_gap_event(esp_gap_ble_cb_event_t event,
             this->identity_source_ = IDENTITY_SOURCE_NVS;
           }
           this->emit_status_("pair_complete", {
-              {"identity_address", this->identity_address_},
+              {"identity_address", this->bond_address_},
+              {"peer_identity", this->peer_identity_or_bond_()},
               {"identity_source", this->identity_source_},
               {"bonding", "bonded"},
               {"note", "post_auth_no_probe"},
+              {"addr_res", resolution},
+              {"rpa", rotating ? "true" : "false"},
           });
         }
         this->att_progress_();
@@ -1866,14 +1996,20 @@ void SonicareCoordinator::condor_answer_change_indications_(const uint8_t *data,
 }
 
 void SonicareCoordinator::list_services() {
+  // Every failure answers with an "error" event so HA stops waiting instead
+  // of running into its timeout.
+  std::string mac = this->get_device_mac();
+  auto fail = [this, &mac](const char *error) {
+    this->emit_(EVENT_SERVICES, {{"mac", mac}, {"error", error}});
+  };
   if (this->parent_ == nullptr || !this->services_discovered_) {
     ESP_LOGW(this->log_tag_.c_str(), "list_services: not connected or service discovery incomplete");
+    fail("not_connected");
     return;
   }
 
   esp_gatt_if_t gattc_if = this->parent_->get_gattc_if();
   uint16_t conn_id = this->parent_->get_conn_id();
-  std::string mac = this->get_device_mac();
 
   uint16_t svc_count = 0;
   esp_ble_gattc_get_attr_count(gattc_if, conn_id,
@@ -1905,6 +2041,7 @@ void SonicareCoordinator::list_services() {
       svc_count * sizeof(esp_gattc_service_elem_t));
   if (services == nullptr) {
     ESP_LOGE(this->log_tag_.c_str(), "list_services: malloc failed");
+    fail("no_memory");
     return;
   }
 
@@ -1914,10 +2051,23 @@ void SonicareCoordinator::list_services() {
   if (err != ESP_OK) {
     ESP_LOGW(this->log_tag_.c_str(), "esp_ble_gattc_get_service failed: %d", err);
     free(services);
+    fail("gattc_error");
     return;
   }
 
   snprintf(count_buf, sizeof(count_buf), "%u", (unsigned) actual);
+  if (actual == 0) {
+    // The cache emptied between the count and the read: still answer.
+    free(services);
+    this->emit_(EVENT_SERVICES, {
+        {"mac", mac},
+        {"service_count", "0"},
+        {"service_index", "0"},
+        {"service_uuid", ""},
+        {"service_chars", ""},
+    });
+    return;
+  }
 
   for (uint16_t i = 0; i < actual; i++) {
     char svc_uuid_buf[esp32_ble::UUID_STR_LEN];
@@ -1934,6 +2084,7 @@ void SonicareCoordinator::list_services() {
                                   &char_count);
 
     std::string chars_str;
+    const char *chars_error = nullptr;
     if (char_count > 0) {
       auto *chars = (esp_gattc_char_elem_t *) malloc(
           char_count * sizeof(esp_gattc_char_elem_t));
@@ -1957,13 +2108,24 @@ void SonicareCoordinator::list_services() {
             if (props & ESP_GATT_CHAR_PROP_BIT_WRITE_NR) p += "w";
             if (props & ESP_GATT_CHAR_PROP_BIT_NOTIFY)   p += "N";
             if (props & ESP_GATT_CHAR_PROP_BIT_INDICATE) p += "I";
-            if (!p.empty())
-              chars_str += "/" + p;
+            // "<uuid>/<props>/<value handle hex>": the handle of the value
+            // attribute (char_handle), one above the declaration handle
+            // that BlueZ/bleak report. Older integrations read only the
+            // first two parts.
+            char handle_buf[8];
+            snprintf(handle_buf, sizeof(handle_buf), "%04x",
+                     (unsigned) chars[j].char_handle);
+            chars_str += "/" + p + "/" + handle_buf;
           }
         } else {
           ESP_LOGW(this->log_tag_.c_str(), "esp_ble_gattc_get_all_char failed: %d", cerr);
+          chars_error = "gattc_error";
         }
         free(chars);
+      } else {
+        ESP_LOGW(this->log_tag_.c_str(), "list_services: malloc failed for %u characteristic(s) of %s",
+                 (unsigned) char_count, svc_uuid_str.c_str());
+        chars_error = "no_memory";
       }
     }
 
@@ -1973,13 +2135,18 @@ void SonicareCoordinator::list_services() {
     ESP_LOGI(this->log_tag_.c_str(), "  [%u] %s → %s", i, svc_uuid_str.c_str(),
              chars_str.empty() ? "(no chars)" : chars_str.c_str());
 
-    this->emit_(EVENT_SERVICES, {
+    std::map<std::string, std::string> event = {
         {"mac", mac},
         {"service_count", count_buf},
         {"service_index", idx_buf},
         {"service_uuid", svc_uuid_str},
         {"service_chars", chars_str},
-    });
+    };
+    // The service itself was listed, but its characteristics could not be:
+    // service_chars is empty.
+    if (chars_error != nullptr)
+      event["chars_error"] = chars_error;
+    this->emit_(EVENT_SERVICES, event);
   }
 
   free(services);
@@ -2010,6 +2177,8 @@ std::map<std::string, std::string> SonicareCoordinator::collect_info_data() {
       for (int i = 0; i < bond_count; i++) {
         if (memcmp(bonded[i].bd_addr, our_bda, 6) == 0) {
           is_paired = true;
+          // Right after boot no connection has looked the identity up yet.
+          this->update_peer_identity_(bonded[i]);
           break;
         }
       }
@@ -2020,7 +2189,7 @@ std::map<std::string, std::string> SonicareCoordinator::collect_info_data() {
   // pair_capable = standalone mode AND no persisted identity AND not connected.
   // External (Mode A) bridges have a fixed MAC in YAML and never use pair-mode.
   bool pair_capable = (this->mode_ == MODE_STANDALONE) &&
-                      this->identity_address_.empty() &&
+                      this->bond_address_.empty() &&
                       !this->connected_;
 
   std::map<std::string, std::string> info = {
@@ -2032,7 +2201,8 @@ std::map<std::string, std::string> SonicareCoordinator::collect_info_data() {
       {"subscriptions", std::string(subs_str)},
       {"notify_throttle_ms", std::string(throttle_str)},
       {"mode", this->mode_.empty() ? std::string(MODE_EXTERNAL) : this->mode_},
-      {"identity_address", this->identity_address_},
+      {"identity_address", this->bond_address_},
+      {"peer_identity", this->peer_identity_or_bond_()},
       {"identity_source",
        this->identity_source_.empty() ? std::string(IDENTITY_SOURCE_NONE)
                                        : this->identity_source_},
@@ -2051,6 +2221,14 @@ std::map<std::string, std::string> SonicareCoordinator::collect_info_data() {
   // ship via ESP-IDF), so surface both for support/diagnostics.
   info["esphome_version"] = ESPHOME_VERSION;
   info["idf_version"] = esp_get_idf_version();
+  info["chip"] = CONFIG_IDF_TARGET;
+  info["addr_res"] = address_resolution_mode();
+#ifdef USE_ESP32_BLE_BLUEDROID_BOND_KEYS
+  // ESPHome 2026.11+ links a workaround for the ESP-IDF 5.5.6 bond loss
+  // (esp-idf#19286, esphome#22559), but only with the native ESP-IDF
+  // toolchain and not on Windows. The IDF version alone cannot tell.
+  info["bond_keys_fix"] = "true";
+#endif
 
   ESP_LOGI(this->log_tag_.c_str(),
            "Info: v%s uptime=%ss heap=%s subs=%s name=%s model=%s",

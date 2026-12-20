@@ -141,6 +141,116 @@ _IDF_FIX_6 = cv.Version(6, 0, 2)
 
 _warned_patched_build = False
 
+# ESP-IDF releases whose Bluetooth stack forgets a bond after the first
+# reconnect (espressif/esp-idf#19286): 5.5.6 (default of ESPHome 2026.10/11)
+# and 6.1.1 (default of ESPHome 2026.12). ESP-IDF 5.5.7 and the 6.1 branch
+# after 6.1.1 carry the fix. Building is still allowed — a bridge without
+# paired devices works — but the warning names the fix. The integration raises
+# a matching repair issue once such a bridge reports in.
+_IDF_BOND_LOSS = (cv.Version(5, 5, 6), cv.Version(6, 1, 1))
+_IDF_BOND_LOSS_URL = (
+    "https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md"
+    "#esp-bridge-loses-pairings-with-esp-idf-556"
+)
+_warned_idf_bond_loss = False
+
+
+# Every chip but the original ESP32 resolves rotating peer addresses in the
+# controller, which ESPHome does not set up (no local privacy). Brushes with a
+# rotating address (Series 7100) then pair but never reconnect. Which brush the
+# bridge will serve is unknown at build time, so this is a hint, not an error;
+# the firmware logs an error once such a bond actually happens.
+_ROTATING_ADDRESS_URL = (
+    "https://github.com/mtheli/philips_sonicare_ble/blob/master/esphome/KNOWN_ISSUES.md"
+    "#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips"
+)
+_HOST_RESOLUTION_FLAG = "-DCONFIG_BT_BLE_RPA_SUPPORTED=0"
+_warned_controller_resolution = False
+
+
+def _warn_controller_address_resolution(full):
+    global _warned_controller_resolution
+    if _warned_controller_resolution:
+        return
+    from esphome.components.esp32 import get_esp32_variant
+    from esphome.components.esp32.const import VARIANT_ESP32
+
+    variant = get_esp32_variant()
+    if variant == VARIANT_ESP32:
+        return
+    build_flags = (full.get("esphome") or {}).get("build_flags") or []
+    if _HOST_RESOLUTION_FLAG in [str(f).strip() for f in build_flags]:
+        return
+    _warned_controller_resolution = True
+    _LOGGER.warning(
+        "philips_sonicare: %s resolves rotating Bluetooth addresses in the "
+        "controller. Brushes with a rotating address (e.g. Series 7100) pair "
+        "but do not reconnect on this chip unless the build moves address "
+        "resolution to the host:\n\n"
+        "esphome:\n"
+        "  build_flags:\n"
+        "    - " + _HOST_RESOLUTION_FLAG + "\n\n"
+        "Details: %s",
+        variant,
+        _ROTATING_ADDRESS_URL,
+    )
+
+
+def _esphome_wraps_bond_keys(idf_version):
+    """True if ESPHome links its own workaround for the bond loss (esphome#22559).
+
+    ESPHome 2026.11+ wraps the affected Bluedroid functions, but only with the
+    native ESP-IDF toolchain and not on Windows. Mirrors the condition in
+    esp32_ble that sets USE_ESP32_BLE_BLUEDROID_BOND_KEYS; older ESPHome has
+    no _drops_bond_keys and no toolchain switch.
+    """
+    try:
+        from esphome.components.esp32_ble import _drops_bond_keys
+        from esphome.helpers import IS_WINDOWS
+    except ImportError:
+        return False
+    return (
+        bool(getattr(CORE, "using_toolchain_esp_idf", False))
+        and not IS_WINDOWS
+        and _drops_bond_keys(idf_version)
+    )
+
+
+def _warn_idf_bond_loss():
+    global _warned_idf_bond_loss
+    if _warned_idf_bond_loss:
+        return
+    if not CORE.is_esp32 or CORE.target_framework != "esp-idf":
+        return
+    idf_version = CORE.data[KEY_CORE][KEY_FRAMEWORK_VERSION]
+    if idf_version not in _IDF_BOND_LOSS:
+        return
+    if _esphome_wraps_bond_keys(idf_version):
+        return
+    _warned_idf_bond_loss = True
+    _LOGGER.warning(
+        "\n"
+        "**************************************************************\n"
+        "philips_sonicare: ESP-IDF %s LOSES PAIRINGS AFTER THE FIRST RECONNECT\n"
+        "**************************************************************\n"
+        "This build uses ESP-IDF %s. Its Bluetooth stack forgets a paired\n"
+        "device after the first disconnect, until the ESP restarts.\n"
+        "ESPHome 2026.11 and newer work around it when building with the\n"
+        "native ESP-IDF toolchain (the default) on Linux or macOS. This\n"
+        "build does not (PlatformIO toolchain or Windows), so pin ESP-IDF\n"
+        "5.5.5 instead:\n"
+        "\n"
+        "esp32:\n"
+        "  framework:\n"
+        "    type: esp-idf\n"
+        "    version: 5.5.5\n"
+        "\n"
+        "Details: %s",
+        idf_version,
+        idf_version,
+        _IDF_BOND_LOSS_URL,
+    )
+
 
 def _extra_scripts_patch_bluedroid(full_config):
     """True if the build applies the bluedroid_null_fix.py pre-build patch."""
@@ -184,6 +294,9 @@ def _final_validate(config):
     # meaningless — skip (the component requires esp-idf anyway).
     if not CORE.is_esp32 or CORE.target_framework != "esp-idf":
         return config
+
+    _warn_idf_bond_loss()
+    _warn_controller_address_resolution(full)
 
     # The crashing code path is only compiled in when Bluedroid's NVS service
     # cache (CONFIG_BT_GATTC_CACHE_NVS_FLASH) is enabled. Two ways to get there:

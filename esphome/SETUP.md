@@ -5,15 +5,15 @@ for the Philips Sonicare Home Assistant integration. The ESP32 connects to the
 toothbrush via BLE and relays data to Home Assistant over WiFi, removing the need
 for direct Bluetooth access from the HA host.
 
-> [!IMPORTANT]
-> This is a **dedicated ESPHome component**, not a standard
-> [ESPHome Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html).
-> The bridge provides stable bonding, notification throttling, and multi-device
-> support; `bluetooth_proxy` is available as a less stable fallback — see
-> [Option C: Bluetooth Proxy](../README.md#option-c-bluetooth-proxy) in the
-> main README. Both can run on the same ESP32 when building with
-> ESPHome 2026.7.1 or newer; on older builders, apply the
-> [Bluedroid NULL-check patch](README.md#bluedroid-null-check-patch-bluedroid_null_fixpy).
+> [!NOTE]
+> This is a dedicated ESPHome component, not a standard [ESPHome Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html). The differences are explained in [Bridge vs. bluetooth_proxy](README.md#bridge-vs-bluetooth_proxy).
+
+The setup takes four steps:
+
+```mermaid
+flowchart LR
+    s1["1. Create the config"] --> s2["2. Flash the ESP32"] --> s3["3. Check the logs"] --> s4["4. Add the integration<br/>and pair the brush"]
+```
 
 ## Contents
 
@@ -28,9 +28,9 @@ for direct Bluetooth access from the HA host.
 - [Step 3: Verify the Bridge Boots](#step-3-verify-the-bridge-boots)
 - [Step 4: Add the Integration in Home Assistant](#step-4-add-the-integration-in-home-assistant)
   - [Expected pair-mode logs](#expected-pair-mode-logs)
-- [Bridge vs. bluetooth_proxy](#bridge-vs-bluetooth_proxy)
-  - [Persisted GATT cache (optional)](#persisted-gatt-cache-optional)
+- [Multi-Device Setup](#multi-device-setup)
 - [Troubleshooting](#troubleshooting)
+  - [Device stays offline after flashing](#device-stays-offline-after-flashing)
   - [ESP32 crashes/reboots when connecting](#esp32-crashesreboots-when-connecting)
   - [Pair-mode times out without finding the brush](#pair-mode-times-out-without-finding-the-brush)
   - ["No philips_sonicare services found"](#no-philips_sonicare-services-found)
@@ -38,74 +38,74 @@ for direct Bluetooth access from the HA host.
   - [OTA install aborts with "WebSocket connection closed"](#ota-install-aborts-with-websocket-connection-closed)
   - [No data after OTA update](#no-data-after-ota-update)
 - [Service & event reference](#service--event-reference)
-- [Multi-Device Setup](#multi-device-setup)
 - [Legacy: external `ble_client:`](#legacy-external-ble_client) — deprecated, for existing YAMLs only
 
 ## Tested Hardware
 
-| Board | Tested | Status |
-| :--- | :---: | :--- |
-| [M5Stack Atom Lite](https://docs.m5stack.com/en/core/ATOM%20Lite) (ESP32-PICO) | :white_check_mark: | Maintainer (up to 3 brushes); Community ([#13](https://github.com/mtheli/philips_sonicare_ble/issues/13), [#27](https://github.com/mtheli/philips_sonicare_ble/issues/27) — HX742X with rotating address) |
-| [M5Stack AtomS3R](https://docs.m5stack.com/en/core/AtomS3R) (ESP32-S3) | :white_check_mark: | Maintainer |
-| [M5Stack AtomS3](https://docs.m5stack.com/en/core/AtomS3) (ESP32-S3) | :white_check_mark: | Community ([#15](https://github.com/mtheli/philips_sonicare_ble/issues/15)) |
-| Generic ESP32 dev board (ESP32-WROOM/PICO) | :white_check_mark: | Community — two brushes on one bridge ([#15](https://github.com/mtheli/philips_sonicare_ble/issues/15)); DOIT ESP32 DevKit v1, `esp32doit-devkit-v1` ([#24](https://github.com/mtheli/philips_sonicare_ble/issues/24)); `esp32dev` ([#1](https://github.com/mtheli/philips_sonicare_ble/issues/1)) |
-| Heemol ESP32 Mini (classic ESP32, mini form factor) | :white_check_mark: | Community ([#20](https://github.com/mtheli/philips_sonicare_ble/issues/20)) |
-| ESP32-S3 DevKitC-1 | :grey_question: | Should work — same SoC as the confirmed AtomS3/AtomS3R |
-| ESP32-C3 / ESP32-C6 | :grey_question: | Untested — BLE stack should be compatible |
+| Board | Tested | Build option¹ | Status |
+| :--- | :---: | :---: | :--- |
+| [M5Stack Atom Lite](https://docs.m5stack.com/en/core/ATOM%20Lite) (ESP32-PICO) | :white_check_mark: | — | Maintainer (up to 3 brushes); Community ([#13](https://github.com/mtheli/philips_sonicare_ble/issues/13), [#27](https://github.com/mtheli/philips_sonicare_ble/issues/27) — HX742X with rotating address) |
+| [M5Stack AtomS3R](https://docs.m5stack.com/en/core/AtomS3R) (ESP32-S3) | :white_check_mark: | needed | Maintainer — HX742X with rotating address |
+| [M5Stack AtomS3](https://docs.m5stack.com/en/core/AtomS3) (ESP32-S3) | :white_check_mark: | needed | Community ([#15](https://github.com/mtheli/philips_sonicare_ble/issues/15)) |
+| [LilyGO T-Dongle-S3](https://lilygo.cc/products/t-dongle-s3) (ESP32-S3) | :white_check_mark: | needed | Community — HX742X with rotating address ([#38](https://github.com/mtheli/philips_sonicare_ble/issues/38)) |
+| SB Components Micro-S3 (ESP32-S3) | :white_check_mark: | needed | Community — two HX742X with rotating address on one bridge ([#38](https://github.com/mtheli/philips_sonicare_ble/issues/38)) |
+| [LCDwiki ES3C35P](https://www.lcdwiki.com/3.5inch_ESP32-S3_Display) / Freenove FNK0104N (ESP32-S3, 3.5" display) | :white_check_mark: | needed | Community — HX960V, `esp32-s3-devkitc-1` ([#47](https://github.com/mtheli/philips_sonicare_ble/issues/47)), example config with display: [`es3c35p-display.yaml`](examples/es3c35p-display.yaml) |
+| Generic ESP32 dev board (ESP32-WROOM/PICO) | :white_check_mark: | — | Community — two brushes on one bridge ([#15](https://github.com/mtheli/philips_sonicare_ble/issues/15)); DOIT ESP32 DevKit v1, `esp32doit-devkit-v1` ([#24](https://github.com/mtheli/philips_sonicare_ble/issues/24)); `esp32dev` ([#1](https://github.com/mtheli/philips_sonicare_ble/issues/1)); AZDelivery ESP32 NodeMCU ([#32](https://github.com/mtheli/philips_sonicare_ble/issues/32)); ESP32-WROOM-32 and a classic dev board, both with brushes that rotate their address ([#38](https://github.com/mtheli/philips_sonicare_ble/issues/38)) |
+| Heemol ESP32 Mini (classic ESP32, mini form factor) | :white_check_mark: | — | Community ([#20](https://github.com/mtheli/philips_sonicare_ble/issues/20)) |
+| ESP32-S3-DevKitC-1 (WROOM-1 N16R8) | :white_check_mark: | needed | Community — four Series 7100 connected at the same time on one bridge, `esp32-s3-devkitc-1` with [`esp32-s3-quad.yaml`](examples/esp32-s3-quad.yaml) ([#54](https://github.com/mtheli/philips_sonicare_ble/issues/54)); without the build option, two HX6600 on an ESP32-S3-N16R8 paired but did not reconnect ([#38](https://github.com/mtheli/philips_sonicare_ble/issues/38)) |
+| ESP32-C3 / ESP32-C6 | :grey_question: | needed | Not yet confirmed with the build option; without it, a HX742X on an ESP32-C3 SuperMini paired but did not reconnect ([#38](https://github.com/mtheli/philips_sonicare_ble/issues/38)) |
+
+¹ `-DCONFIG_BT_BLE_RPA_SUPPORTED=0` under `esphome: build_flags`, see [Required changes](#required-changes), item 4. Every chip but the original ESP32 needs it for brushes with a rotating address (Series 7100, Sonicare For Kids HX6600), see the [known issue](KNOWN_ISSUES.md#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips). Brushes with a fixed address work without it.
 
 ## Prerequisites
 
+- **ESPHome 2026.7.1 or newer**, as the Home Assistant add-on (ESPHome Device Builder) or standalone. New to ESPHome? Start with [Getting Started with ESPHome and Home Assistant](https://esphome.io/guides/getting_started_hassio/). Older versions cannot build the example configs, and running `bluetooth_proxy:` on the same ESP crashes them, see [ESP32 crashes/reboots when connecting](#esp32-crashesreboots-when-connecting).
 - **ESP32 board** — see [Tested Hardware](#tested-hardware) above
-- **ESPHome** — installed as Home Assistant add-on or standalone
 - **Philips Sonicare toothbrush** — see [Tested Models](../README.md#tested-models)
-- **ESPHome 2026.7.1 or newer** if `bluetooth_proxy:` runs on the same
-  ESP — on older builders that combination crashes Bluedroid during
-  service discovery (the component aborts the build); see
-  [ESP32 crashes/reboots when connecting](#esp32-crashesreboots-when-connecting)
-  in Troubleshooting for the patch if you must stay on an old builder.
 
 ## Setup overview
 
-The bridge supports two configuration paths. Both run on the same standalone
-component — they only differ in how the brush gets associated with the bridge:
+There are two ways to tell the bridge which brush it belongs to:
 
-- **Auto-Discovery** ⭐ — no MAC in YAML. The ESP scans for the
-  Sonicare service UUID and bonds with the brush you put into pair-mode via
-  the HA setup dialog. The bridge then resolves rotating BLE addresses (RPA)
-  back to the same brush automatically. Recommended for all new setups —
-  works for every supported model, including those with bonding.
-- **Fixed MAC** — set `mac_address:` directly in the `philips_sonicare:`
-  entry. The bridge connects to that MAC automatically on boot, no HA
-  pair-dialog needed. Useful when the brush's BLE address is stable
-  (no RPA rotation) and you want deterministic slot assignment from YAML.
+- **Auto-Discovery** ⭐ (recommended, works with every brush) — no MAC address in the YAML. You pair the brush through the Home Assistant setup dialog.
+- **Fixed MAC** — you write the brush's MAC address into the YAML and the bridge connects to it on its own. Only for brushes whose address never changes. The Series 7100 (HX742X) and Sonicare For Kids HX6600 change their address, so do not use Fixed MAC for them.
 
-<sub>⭐ marks the preferred path for new setups.</sub>
+The walkthrough below uses Auto-Discovery, with the Fixed MAC variant called out where the steps differ.
 
-> [!IMPORTANT]
-> The most recent Sonicares (e.g. Series 7100 / HX742X) use RPA — their
-> advertised MAC changes on every power cycle. Pinning a MAC for those models
-> will work until the brush rotates its address, after which the bridge can't
-> reconnect. Auto-Discovery handles RPA transparently via the bond's identity
-> resolving key, which is why it's the recommended default.
+Which example config and which path fit your setup:
 
-The walkthrough below uses Auto-Discovery as the primary flow, with the Fixed
-MAC variant called out where the steps differ.
-
-> [!NOTE]
-> A third configuration via an external `ble_client:` block exists for
-> backwards compatibility with older configs.
-> See [Legacy: external `ble_client:`](#legacy-external-ble_client) at the
-> bottom — new setups should not use it; it offers no advantage over Fixed
-> MAC.
+```mermaid
+flowchart TD
+    board{"Which board?"}
+    board -->|"M5Stack Atom Lite"| brushes{"How many brushes?"}
+    brushes -->|"1"| lite["atom-lite.yaml"]
+    brushes -->|"2"| dual["atom-lite-dual.yaml"]
+    brushes -->|"3"| triple["atom-lite-triple.yaml"]
+    board -->|"M5Stack AtomS3 / AtomS3R / AtomS3 Lite"| s3["atom-s3.yaml<br/>one brush; more: Multi-Device Setup"]
+    board -->|"LCDwiki ES3C35P / Freenove FNK0104N"| disp["es3c35p-display.yaml"]
+    board -->|"other ESP32 board"| generic["esp32-generic.yaml<br/>set board: to your board;<br/>on S3, C3, C6 also uncomment the build option"]
+    lite & dual & triple & s3 & disp & generic --> pair{"Does the brush change its address?<br/>Series 7100, Sonicare For Kids HX6600"}
+    pair -->|"yes / not sure"| auto["Auto-Discovery ⭐"]
+    pair -->|"no"| either["Auto-Discovery ⭐ or Fixed MAC"]
+```
 
 ## Step 1: Create the ESPHome Configuration
 
-Use one of the templates as a starting point — copy to your ESPHome
-configuration directory and customize:
+Start from one of the example configs in [`examples/`](examples/). For example:
 
-- [`esphome/atom-lite.yaml`](atom-lite.yaml) — single brush
-- [`esphome/atom-lite-dual.yaml`](atom-lite-dual.yaml) — 2 brushes
-- [`esphome/atom-lite-triple.yaml`](atom-lite-triple.yaml) — 3 brushes (practical limit on Atom Lite)
+- [`atom-lite.yaml`](examples/atom-lite.yaml) — M5Stack Atom Lite, one brush
+- [`atom-s3.yaml`](examples/atom-s3.yaml) — M5Stack AtomS3 / AtomS3R / AtomS3 Lite (ESP32-S3)
+- [`esp32-generic.yaml`](examples/esp32-generic.yaml) — any classic ESP32 dev board
+
+All examples, including configs for two and three brushes, are listed in the [README](README.md#contents).
+
+To get it into the ESPHome dashboard:
+
+1. In the ESPHome dashboard, click **+ New Device**, give it a name and pick your board type. When it offers to install, choose **Skip**.
+2. The dashboard has created a config for your board. Click **Edit** on the new device and note two values from it: the `board:` under `esp32:`, and the API encryption key under `api: encryption: key:` (you need it for `secrets.yaml` below).
+3. Open the example on GitHub and copy it with the **Copy raw file** button (top right of the file). Replace the whole content in the dashboard editor with it, set `name:` to the name you chose and `board:` to the value you noted, then make the changes below and click **Save**.
+
+The examples load the component with `ref: master`, which is fine to start with. To stay on a fixed release instead, see [Version pinning](README.md#version-pinning).
 
 If you already have an ESP32 running other components (e.g. `ble_adv_proxy`,
 `bluetooth_proxy`), you can add the Sonicare component to your existing config
@@ -113,53 +113,62 @@ instead of using the template.
 
 ### Required changes
 
-1. **Board type** — the template targets the M5Stack Atom Lite. Change to your
-   board if different:
+1. **Board type** — each example targets one board. Use the `board:` value the dashboard created for your device (step 2 above):
    ```yaml
    esp32:
      board: m5stack-atom   # or m5stack-atoms3, esp32dev, esp32-s3-devkitc-1, …
    ```
 
-2. **Secrets** — create or update your `secrets.yaml` with:
+2. **Secrets** — the examples read passwords from `secrets.yaml`. In the ESPHome dashboard, open it with **Secrets** (top right) and add:
    ```yaml
-   api_encryption_key: "<generate with `esphome wizard`>"
-   ota_password: "<your OTA password>"
-   wifi_ssid: "<your WiFi SSID>"
-   wifi_password: "<your WiFi password>"
-   fallback_password: "<fallback AP password>"
+   api_encryption_key: "<the key you copied from the new device>"
+   ota_password: "<choose a password for wireless updates>"
+   wifi_ssid: "<your Wi-Fi name>"
+   wifi_password: "<your Wi-Fi password>"
+   fallback_password: "<choose a password>"
    ```
+   `fallback_password` protects the hotspot the ESP opens when it cannot reach your Wi-Fi. If you did not copy a key, the [ESPHome API page](https://esphome.io/components/api/) can generate one.
+
+3. **ESP-IDF 5.5.5 with ESPHome 2026.10 and newer** — their default ESP-IDF 5.5.6 (2026.10, 2026.11) or 6.1.1 (2026.12) makes the bridge lose pairings after the first disconnect, unless ESPHome's workaround applies ([details](KNOWN_ISSUES.md#esp-bridge-loses-pairings-with-esp-idf-556)). The examples already pin it; in your own config add:
+   ```yaml
+   esp32:
+     framework:
+       type: esp-idf
+       version: 5.5.5
+   ```
+   ESPHome warns that this is not the recommended version; that is expected. Keep the line until the [known issue](KNOWN_ISSUES.md#esp-bridge-loses-pairings-with-esp-idf-556) says it is fixed.
+
+4. **Build option on ESP32-S3, C3, C6 and other newer chips** — needed for brushes with a rotating address (Series 7100, Sonicare For Kids HX6600). Without it the bridge pairs, but loses the brush after the first session. [`atom-s3.yaml`](examples/atom-s3.yaml) already has it; otherwise add:
+   ```yaml
+   esphome:
+     build_flags:
+       - -DCONFIG_BT_BLE_RPA_SUPPORTED=0
+   ```
+   Not needed on the original ESP32. See the [known issue](KNOWN_ISSUES.md#brushes-with-a-rotating-address-stop-reconnecting-on-newer-esp32-chips).
 
 ### What you should NOT change
 
-- **Framework**: must be `esp-idf` (not Arduino) — the Arduino framework uses a
-  precompiled Bluetooth library (`libbt.a`) that limits notification subscriptions
-  to 5 (`BTA_GATTC_NOTIF_REG_MAX=5`). The Sonicare needs 11+ concurrent
-  subscriptions. With ESP-IDF, this limit is configurable via `sdkconfig_options`
-- **sdkconfig options**: `CONFIG_BT_GATTC_MAX_CACHE_CHAR: "80"` and
-  `CONFIG_BT_GATTC_NOTIF_REG_MAX: "20"`, because we subscribe to 11+
-  characteristics. The notification limit alone would survive without them —
-  ESPHome defaults it to 12 through `esp32_ble`'s `max_notifications` — but
-  that one spare slot is gone the moment a `bluetooth_proxy`, a second
-  `ble_client` or a second brush shares the node, and the failure is silent.
-  `MAX_CACHE_CHAR` is the other case: ESPHome never sets it, so leaving it out
-  really does run against the ESP-IDF default of 40
-- **API flags**: `custom_services: true` and `homeassistant_services: true` — required
-  for the bridge component to register its services
-- **external_components**: the component is loaded directly from this GitHub repository.
-  The `refresh: 0s` setting ensures the latest code is fetched on every build
+- **Framework** `esp-idf` — the Arduino framework cannot raise the Bluetooth limits the bridge needs.
+- **`sdkconfig_options`** `CONFIG_BT_GATTC_MAX_CACHE_CHAR` and `CONFIG_BT_GATTC_NOTIF_REG_MAX`, and `max_notifications` under `esp32_ble:` — without them some sensors silently stop updating. Background: [Notification subscription limit](KNOWN_ISSUES.md#notification-subscription-limit-default-too-low).
+- **API flags** `custom_services: true` and `homeassistant_services: true` — the bridge needs them to register its services.
+- **`external_components`** — loads the component from this repository. With `ref: master`, `refresh: 0s` fetches the latest code on every build; to stay on a release, set `ref:` to its tag (see [Version pinning](README.md#version-pinning)).
 
 ### Minimal config snippets
 
-If you're adding this to an existing ESPHome config, these are the blocks you
-need. The shared infrastructure (framework, api, ble) is identical — only the
-`philips_sonicare:` entry differs between the two paths.
+If you're adding the bridge to an existing ESPHome config, these are the blocks you need. The shared infrastructure is the same for both paths; only the `philips_sonicare:` entry differs.
 
 #### Shared infrastructure
 
 ```yaml
+esphome:
+  # Uncomment on ESP32-S3, C3, C6 and other newer chips, see Required changes, item 4
+  # build_flags:
+  #   - -DCONFIG_BT_BLE_RPA_SUPPORTED=0
+
 esp32:
   framework:
     type: esp-idf
+    version: 5.5.5   # see Required changes, item 3
     sdkconfig_options:
       CONFIG_BT_GATTC_MAX_CACHE_CHAR: "80"
       CONFIG_BT_GATTC_NOTIF_REG_MAX: "20"
@@ -180,7 +189,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/mtheli/philips_sonicare_ble
-      ref: master
+      ref: master   # or a release tag, see Version pinning in the README
       path: esphome/components
     components: [philips_sonicare]
     refresh: 0s
@@ -205,6 +214,9 @@ philips_sonicare:
 ```
 
 #### Fixed MAC
+
+<details>
+<summary>Only for brushes with a fixed address — click to expand</summary>
 
 Set `mac_address:` to pin the bridge to a specific brush. The bridge connects
 on boot without going through the HA pair-dialog:
@@ -233,14 +245,14 @@ after being picked up from the charger or turned on/off:
 - **ESPHome logs**: any ESP32 with `esp32_ble_tracker` enabled will print
   `Found device … Name: 'Philips Sonicare'`
 
+</details>
+
 ## Step 2: Flash the ESP32
 
-1. Open the **ESPHome Dashboard** in Home Assistant
-2. Add a new device or upload your customized YAML
-3. Click **Install** and choose your flashing method:
-   - USB for first-time flash
-   - OTA for subsequent updates
-4. Wait for the build and flash to complete
+1. In the ESPHome dashboard, click **Install** on the device.
+2. **First flash:** connect the ESP32 by USB and choose **Plug into this computer** (needs Chrome or Edge) or **Plug into the computer running ESPHome Device Builder** (USB on the Home Assistant machine).
+3. **Later updates:** choose **Wirelessly**.
+4. Wait until the build and flash are done. The first build takes several minutes.
 
 > [!NOTE]
 > Switching between Arduino and ESP-IDF framework requires a full clean build
@@ -254,8 +266,7 @@ after being picked up from the charger or turned on/off:
 
 ## Step 3: Verify the Bridge Boots
 
-After flashing, the ESP32 boots and starts scanning. The expected boot log
-depends on which configuration path you chose.
+After flashing, the ESP32 boots and starts scanning. To watch it, click **Logs** on the device in the ESPHome dashboard. The expected boot log depends on which configuration path you chose.
 
 **Auto-Discovery (no MAC, no stored bond)** — the bridge does **not** initiate
 any connection on its own; it waits for the HA setup flow to arm pair-mode:
@@ -263,7 +274,7 @@ any connection on its own; it waits for the HA setup flow to arm pair-mode:
 ```
 [I][philips_sonicare:065]: Services registered
 [I][philips_sonicare:072]: No identity in flash — UUID scan mode (waiting for pair-mode)
-[C][philips_sonicare:110]: Philips Sonicare Bridge v1.3.0
+[C][philips_sonicare:110]: Philips Sonicare Bridge vX.Y.Z
 ```
 
 The `No identity in flash — UUID scan mode` line confirms the bridge is up and
@@ -278,7 +289,7 @@ immediately:
 ```
 [I][philips_sonicare:065]: Services registered
 [I][philips_sonicare:063]: Using configured MAC address — MAC mode
-[C][philips_sonicare:110]: Philips Sonicare Bridge v1.3.0
+[C][philips_sonicare:110]: Philips Sonicare Bridge vX.Y.Z
 ```
 
 After a successful pair, subsequent boots show the brush reconnecting on its own:
@@ -292,19 +303,20 @@ After a successful pair, subsequent boots show the brush reconnecting on its own
 ```
 
 > [!NOTE]
-> Most Sonicare models (DiamondClean Smart HX992X) use **open GATT without
-> bonding** — no `auth success` line is expected. Models with bonding
-> (Prestige HX999X, ExpertClean HX962X, HX991M, HX742X Condor) emit
-> `auth success` after a successful pair-mode flow.
+> Not every brush pairs. The DiamondClean Smart HX992X and the older Sonicare For Kids HX63xx connect without pairing, so no `auth success` line appears. Brushes that pair (Prestige HX999X, ExpertClean HX962X, HX991M, Series 7100 HX742X and the newer Sonicare For Kids HX6600) log `auth success` after a successful pair-mode run. Either way the bridge reconnects on its own after a reboot.
 
 ## Step 4: Add the Integration in Home Assistant
 
-1. Install the **Philips Sonicare** integration in Home Assistant
-   (via [HACS](../README.md#installation) or manually)
-2. Go to **Settings > Devices & Services > + Add Integration** and search for **Philips Sonicare**
-3. Select **"ESP32 Bridge"** → pick your ESP32 from the list
-4. If the ESP exposes multiple bridge slots (multi-device setup), pick the one
+1. **Add the ESP32 to Home Assistant.** After its first boot it shows up under **Settings > Devices & Services** as a discovered ESPHome device. Click **Add** (or **Configure**) and confirm. If you are asked for the encryption key, enter the `api_encryption_key` from your `secrets.yaml`. The Philips Sonicare setup can only offer ESPs that are added here.
+2. Install the **Philips Sonicare** integration in Home Assistant
+   (via the [Marketplace](../README.md#installation) or manually)
+3. Go to **Settings > Devices & Services > + Add Integration** and search for **Philips Sonicare**
+4. Select **"ESP32 Bridge (ESPHome)"** → pick your ESP32 from the list
+5. If the ESP exposes multiple bridge slots (multi-device setup), pick the one
    you want to bond
+
+> [!TIP]
+> Want to see the dialogs before you start? The [interactive config-flow walkthrough](https://mtheli.github.io/philips_sonicare_ble/config_flow_walkthrough.html) lets you click through every setup screen with example data.
 
 What happens next depends on the configuration path:
 
@@ -321,16 +333,9 @@ integration goes straight to **"Pair toothbrush with bridge"**:
 > bond — the bridge bonds to the first matching brush, period. The pair dialog
 > in HA reminds you of this.
 
-**Fixed MAC** — the slot already has an identity from YAML
-(`pair_capable=false`), so the pair dialog is skipped and the integration
-goes straight to capability detection. Make sure the brush is reachable
-(within range, not on the charger) on first setup so the bridge can complete
-GATT discovery; bonded models will run the SMP exchange on this first
-connection.
+**Fixed MAC** — there is no pair dialog. Switch on the brush, keep it within range (not on the charger), then continue.
 
-After both paths, the integration reads the toothbrush capabilities and shows
-the **Connection via ESP32 Bridge** page (v1.3.0, BLE Connected, bond status,
-MAC, etc.). Click **Read capabilities** to finish setup.
+After both paths, the integration shows the **Connection via ESP32 Bridge** page (bridge version, BLE connection, pairing status, MAC). Click **Read capabilities** to finish setup.
 
 ### Expected pair-mode logs
 
@@ -354,178 +359,7 @@ HX742X / Series 7100 framed transport. After `Bonded — saving identity`
 the bridge writes the bond to NVS and the brush will reconnect on its own
 across reboots (no further pair-mode needed).
 
-> [!NOTE]
-> Models with **open GATT** (DiamondClean Smart HX992X) skip the SMP / auth
-> dance — you'll see `Connected to Sonicare …` and `Service discovery complete`
-> but no `auth success` line. Bond persistence still works via the saved
-> identity, so reconnect on next boot is the same.
-
-## Bridge vs. bluetooth_proxy
-
-The standard ESPHome `bluetooth_proxy` transparently relays BLE connections
-from Home Assistant through the ESP32. From ESPHome 2026.7.1 (older
-builders need the [Bluedroid NULL-check
-patch](README.md#bluedroid-null-check-patch-bluedroid_null_fixpy))
-it works for a single Sonicare — but it has real drawbacks:
-
-- **No notification throttling** — the full BLE stream goes over WiFi.
-  With multiple Sonicares on one proxy, this overloads the WiFi socket
-  queue.
-- **Silent-connection failures** in multi-device setups — a brush can
-  stop delivering notifications while the proxy stays reachable,
-  requiring a Home Assistant integration reload to recover.
-- **Bond keys live on the proxy's NVS** — first connect after reboot
-  races service discovery against re-encryption (~5 s extra delay).
-
-This dedicated Bridge component manages the GATT connection directly on
-the ESP32 with its own pairing stack, notification throttle, and
-per-device subscription state — avoiding all three issues. Reconnects
-on a bonded brush also eagerly initiate SMP encryption (rather than
-discovering the need via a probe read), so the handshake overlaps with
-the post-SDP read pass instead of serialising behind it.
-
-### Persisted GATT cache (optional)
-
-Setting `CONFIG_BT_GATTC_CACHE_NVS_FLASH: "y"` under `esp32.framework.sdkconfig_options`
-persists the discovered GATT table to NVS keyed by the bonded peer's
-identity. The first connect after a flash or unpair still runs the full
-~4 s SDP; subsequent reconnects to the same brush hit the cache in tens
-of ms and skip discovery entirely. On a brush you reconnect to often,
-this is the biggest single contributor to reconnect latency.
-
-The cache-save path in older Bluedroid has the same NULL deref as the
-`bluetooth_proxy` coexistence bug — fixed from ESPHome 2026.7.1
-(ESP-IDF 5.5.5). On older builders this flag depends on the
-[Bluedroid NULL-check patch](README.md#bluedroid-null-check-patch-bluedroid_null_fixpy)
-(the component enforces this at compile time). Disable the flag if
-you'd rather skip the patch — the bridge still works, just runs the
-full SDP on every wake.
-
-## Troubleshooting
-
-### ESP32 crashes/reboots when connecting
-
-On builds from ESPHome < 2026.7.1 with `bluetooth_proxy:` enabled, the ESP32
-crashes in the Bluedroid GATT cache during service discovery with
-`Fault - LoadProhibited / bta_gattc_cache_save`. Since bridge firmware v1.10.0
-the component refuses to build that crash-prone combination and prints the
-options below instead.
-
-**Fix:** update to ESPHome 2026.7.1 or newer (it bundles ESP-IDF 5.5.5, which
-carries the upstream fix) and rebuild. If you have to stay on an older builder,
-apply the
-[Bluedroid NULL-check patch](README.md#bluedroid-null-check-patch-bluedroid_null_fixpy)
-or disable `bluetooth_proxy`.
-
----
-
-### Pair-mode times out without finding the brush
-
-Two distinct causes, and the ESP log tells them apart.
-
-**Cause 1 — the scanner ran passively (only with `bluetooth_proxy:` on the
-same ESP).** Sonicare handles send the service UUID that pair-mode matches on
-only in the scan response, which a passive scan never requests — the bridge
-cannot see the brush at all, however close and awake it is. When
-`bluetooth_proxy:` is compiled in, Home Assistant owns the shared scanner and
-its per-device scanning mode (default **Auto** since HA 2026.6, which scans
-passively) overrides the `esp32_ble_tracker` `scan_parameters` at runtime.
-Firmware v1.11.0 names this case when the window closes:
-
-```
-[W][philips_sonicare:311]: Pair-mode ran its whole window with the BLE scanner PASSIVE — the toothbrush could not be discovered. …
-```
-
-**Fix:** pairing from the integration's setup dialog handles this on its own
-from v0.24.0 — it requests active scan windows for the whole pair window, and
-if none could be had, the timeout dialog says so. If you see the warning
-anyway (older integration, scanning mode pinned to *Passive*, or pair-mode
-armed manually via **Developer tools > Actions**), set the ESP's Bluetooth
-scanning mode to **Active** under **Settings > Devices & Services > ESPHome >
-Configure** and try again. Without `bluetooth_proxy:` in the YAML this cause
-is off the table — `scan_parameters.active: true` applies unconditionally.
-
-**Cause 2 — timing.** No warning in the log, the scanner was active, the
-brush just never advertised into the window: it only advertises for
-~20 seconds after waking up.
-
-**Fix:** work through these, in order:
-
-- Press the power button or pick the brush up from the charger immediately
-  before clicking **Start pairing**, then keep it on
-- Remember the brush is **not reachable** via BLE while on the charging stand
-- Make sure no phone has an active connection to the brush — close or uninstall
-  the Sonicare app
-- Keep the brush within ~1 m of the ESP during pair-mode
-
----
-
-### "No philips_sonicare services found"
-
-**Fix:** add `custom_services: true` and `homeassistant_services: true` under
-the `api:` section of your ESPHome config. Both flags are required since
-ESPHome 2025.7.0.
-
----
-
-### "No ESPHome devices found" in HA config flow
-
-The ESP32 must be fully set up and connected to Home Assistant via the ESPHome
-integration before the config flow can offer it.
-
-**Fix:**
-
-- Check **Settings > Devices & Services > ESPHome** — your device should be
-  listed there
-- On a fresh ESPHome install, wait for the device to come online after flashing
-
----
-
-### OTA install aborts with "WebSocket connection closed"
-
-The build log stops mid-compile (e.g. `[1473/1521] Building CXX object ...`) and
-the dashboard afterwards reports the device as out of sync, still on its
-previously deployed version. Nothing was flashed — the ESP keeps running its old
-binary, so this is safe to retry.
-
-It is most common on the first install after the ESPHome builder itself was
-updated: crossing a builder version forces a near-complete recompile (~1500
-compile units) instead of the usual handful, and the dashboard's log stream is
-an Ingress WebSocket that can be dropped during those minutes of sustained CPU
-and RAM use. A sleeping browser tab or a reverse-proxy timeout produces the same
-symptom.
-
-**Fix:** click **Install** again. The object cache survives, so the retry only
-compiles what was left and completes quickly.
-
----
-
-### No data after OTA update
-
-After an OTA flash, the ESP32 reboots and reconnects to the toothbrush via BLE
-before Home Assistant re-establishes the API stream (~5-10 seconds). The bridge
-automatically re-fires the "ready" event every 15 seconds until HA subscribes to
-notifications.
-
-**Fix:** if data still doesn't flow after that:
-
-- **Reload the integration** in HA (Settings > Devices & Services >
-  Philips Sonicare > ... > Reload)
-- Check ESPHome logs for `BLE connected, no subscriptions — re-firing ready`
-- Check HA logs for `ESP bridge rebooted — forcing re-setup`
-
----
-
-## Service & event reference
-
-The bridge exposes its functionality to Home Assistant as a small set of
-ESPHome services (`ble_read_char`, `ble_subscribe`, `ble_pair_mode`, …) and
-fires events back (`esphome.philips_sonicare_ble_data`,
-`esphome.philips_sonicare_ble_status`, `esphome.philips_sonicare_ble_services`).
-For the architecture diagram, the full per-service signatures, and the event
-field reference, see **[PROTOCOL.md](PROTOCOL.md)**.
-
----
+Brushes that connect without pairing show no `auth success` line here, see the note in [Step 3](#step-3-verify-the-bridge-boots).
 
 ## Multi-Device Setup
 
@@ -573,7 +407,7 @@ turn ignore every advertisement in the meantime.
 
 1. Add one `philips_sonicare:` entry per brush, each with a unique `id` and
    `bridge_id` and no `mac_address:`. Size `sdkconfig_options` for the final
-   brush count right away — see [`atom-lite-triple.yaml`](atom-lite-triple.yaml).
+   brush count right away — see [`atom-lite-triple.yaml`](examples/atom-lite-triple.yaml).
    Running out of notification slots produces no build error, only sensors that
    never update.
 2. Flash, then run the [ESP32 Bridge setup
@@ -600,8 +434,9 @@ that stable identity — the pairing log names it:
 ```
 
 Full examples:
-- [`esphome/atom-lite-dual.yaml`](atom-lite-dual.yaml) — 2 brushes
-- [`esphome/atom-lite-triple.yaml`](atom-lite-triple.yaml) — 3 brushes (Atom Lite limit)
+- [`examples/atom-lite-dual.yaml`](examples/atom-lite-dual.yaml) — 2 brushes
+- [`examples/atom-lite-triple.yaml`](examples/atom-lite-triple.yaml) — 3 brushes (Atom Lite limit)
+- [`examples/esp32-s3-quad.yaml`](examples/esp32-s3-quad.yaml) — 4 brushes on a generic ESP32-S3 board
 
 > [!IMPORTANT]
 > **RAM limit on single-core ESP32 boards.** The M5Stack Atom Lite
@@ -622,7 +457,9 @@ Full examples:
 >   path if you already have hardware.
 > - **An ESP32-S3 board** (e.g. [M5Stack AtomS3R](https://docs.m5stack.com/en/core/AtomS3R)
 >   or ESP32-S3-DevKitC-1) — dual-core, more SRAM, enough headroom for
->   4 brushes on a single bridge.
+>   4 brushes on a single bridge (confirmed on an ESP32-S3-DevKitC-1 with
+>   four brushes connected at once, [#54](https://github.com/mtheli/philips_sonicare_ble/issues/54)). Start from
+>   [`esp32-s3-quad.yaml`](examples/esp32-s3-quad.yaml).
 >
 > ESP32-C3 / ESP32-C6 are not recommended for multi-brush setups (single
 > core + less SRAM than Atom Lite).
@@ -630,6 +467,165 @@ Full examples:
 > [!NOTE]
 > Each toothbrush should only be connected via **one** path — either Direct BLE
 > or ESP Bridge, not both simultaneously.
+
+---
+
+## Troubleshooting
+
+Known problems with ESPHome, ESP-IDF and particular chips, with workarounds, are listed in the [ESP bridge known issues](KNOWN_ISSUES.md).
+
+Click a problem to expand it.
+
+<a id="device-stays-offline-after-flashing"></a>
+<details>
+<summary><b>Device stays offline after flashing</b></summary>
+
+> The dashboard shows the device as offline and it does not show up in Home Assistant. Almost always the ESP cannot join your Wi-Fi.
+>
+> **Fix:**
+>
+> - Check `wifi_ssid` and `wifi_password` in `secrets.yaml` (exact spelling, case-sensitive), then install again by USB.
+> - The ESP only supports 2.4 GHz Wi-Fi. A network that is 5 GHz only does not work.
+> - When it cannot connect, the ESP opens its own hotspot after about a minute, named like the `ap: ssid:` in the config (e.g. `Atom-Lite-Fallback`). Join it with your phone using the `fallback_password`, and the page that opens lets you pick your Wi-Fi and enter the password.
+> - To see what the ESP is doing, connect it by USB and open **Logs** in the dashboard.
+
+</details>
+
+<a id="esp32-crashesreboots-when-connecting"></a>
+<details>
+<summary><b>ESP32 crashes/reboots when connecting</b></summary>
+
+> On builds from ESPHome < 2026.7.1 with `bluetooth_proxy:` enabled, the ESP32
+> crashes in the Bluedroid GATT cache during service discovery with
+> `Fault - LoadProhibited / bta_gattc_cache_save`. Since bridge firmware v1.10.0
+> the component refuses to build that crash-prone combination and prints the
+> options below instead.
+>
+> **Fix:** update to ESPHome 2026.7.1 or newer (it bundles ESP-IDF 5.5.5, which
+> carries the upstream fix) and rebuild. If you have to stay on an older ESPHome,
+> set `bluetooth_proxy: cache_services: false`, apply the
+> [Bluedroid NULL-check patch](README.md#bluedroid-null-check-patch-bluedroid_null_fixpy),
+> or disable `bluetooth_proxy`.
+
+</details>
+
+<a id="pair-mode-times-out-without-finding-the-brush"></a>
+<details>
+<summary><b>Pair-mode times out without finding the brush</b></summary>
+
+> Two possible causes. Start with the first.
+>
+> **Cause 1 — timing.** No warning in the log, the scanner was active, the
+> brush just never advertised into the window: it only advertises for
+> ~20 seconds after waking up.
+>
+> **Fix:** work through these, in order:
+>
+> - Press the power button or pick the brush up from the charger immediately
+>   before clicking **Start pairing**, then keep it on
+> - Remember the brush is **not reachable** via BLE while on the charging stand
+> - Make sure no phone has an active connection to the brush — close or uninstall
+>   the Sonicare app
+> - Keep the brush within ~1 m of the ESP during pair-mode
+>
+> **Cause 2 — only if `bluetooth_proxy:` is in your YAML: the scanner ran
+> passively.** Sonicare handles send the service UUID that pair-mode matches on
+> only in the scan response, which a passive scan never requests — the bridge
+> cannot see the brush at all, however close and awake it is. When
+> `bluetooth_proxy:` is compiled in, Home Assistant owns the shared scanner and
+> its per-device scanning mode (default **Auto** since HA 2026.6, which scans
+> passively) overrides the `esp32_ble_tracker` `scan_parameters` at runtime.
+> Firmware v1.11.0 names this case when the window closes:
+>
+> ```
+> [W][philips_sonicare:311]: Pair-mode ran its whole window with the BLE scanner PASSIVE — the toothbrush could not be discovered. …
+> ```
+>
+> **Fix:** pairing from the integration's setup dialog handles this on its own
+> from v0.24.0 — it requests active scan windows for the whole pair window, and
+> if none could be had, the timeout dialog says so. If you see the warning
+> anyway (older integration, scanning mode pinned to *Passive*, or pair-mode
+> armed manually via **Developer tools > Actions**), set the ESP's Bluetooth
+> scanning mode to **Active** under **Settings > Devices & Services > ESPHome >
+> Configure** and try again. Without `bluetooth_proxy:` in the YAML this cause
+> is off the table — `scan_parameters.active: true` applies unconditionally.
+
+</details>
+
+<a id="no-philips_sonicare-services-found"></a>
+<details>
+<summary><b>"No philips_sonicare services found"</b></summary>
+
+> **Fix:** add `custom_services: true` and `homeassistant_services: true` under
+> the `api:` section of your ESPHome config. Both flags are required since
+> ESPHome 2025.7.0.
+
+</details>
+
+<a id="no-esphome-devices-found-in-ha-config-flow"></a>
+<details>
+<summary><b>"No ESPHome devices found" in HA config flow</b></summary>
+
+> The ESP32 must be fully set up and connected to Home Assistant via the ESPHome
+> integration before the config flow can offer it.
+>
+> **Fix:**
+>
+> - Check **Settings > Devices & Services > ESPHome** — your device should be
+>   listed there
+> - On a fresh ESPHome install, wait for the device to come online after flashing
+
+</details>
+
+<a id="ota-install-aborts-with-websocket-connection-closed"></a>
+<details>
+<summary><b>OTA install aborts with "WebSocket connection closed"</b></summary>
+
+> The build log stops mid-compile (e.g. `[1473/1521] Building CXX object ...`) and
+> the dashboard afterwards reports the device as out of sync, still on its
+> previously deployed version. Nothing was flashed — the ESP keeps running its old
+> binary, so this is safe to retry.
+>
+> It is most common on the first install after the ESPHome builder itself was
+> updated: crossing a builder version forces a near-complete recompile (~1500
+> compile units) instead of the usual handful, and the dashboard's log stream is
+> an Ingress WebSocket that can be dropped during those minutes of sustained CPU
+> and RAM use. A sleeping browser tab or a reverse-proxy timeout produces the same
+> symptom.
+>
+> **Fix:** click **Install** again. The object cache survives, so the retry only
+> compiles what was left and completes quickly.
+
+</details>
+
+<a id="no-data-after-ota-update"></a>
+<details>
+<summary><b>No data after OTA update</b></summary>
+
+> After an OTA flash, the ESP32 reboots and reconnects to the toothbrush via BLE
+> before Home Assistant re-establishes the API stream (~5-10 seconds). The bridge
+> automatically re-fires the "ready" event every 15 seconds until HA subscribes to
+> notifications.
+>
+> **Fix:** if data still doesn't flow after that:
+>
+> - **Reload the integration** in HA (Settings > Devices & Services >
+>   Philips Sonicare > ... > Reload)
+> - Check ESPHome logs for `BLE connected, no subscriptions — re-firing ready`
+> - Check HA logs for `ESP bridge rebooted — forcing re-setup`
+
+</details>
+
+---
+
+## Service & event reference
+
+The bridge exposes its functionality to Home Assistant as a small set of
+ESPHome services (`ble_read_char`, `ble_subscribe`, `ble_pair_mode`, …) and
+fires events back (`esphome.philips_sonicare_ble_data`,
+`esphome.philips_sonicare_ble_status`, `esphome.philips_sonicare_ble_services`).
+For the architecture diagram, the full per-service signatures, and the event
+field reference, see **[PROTOCOL.md](PROTOCOL.md)**.
 
 ---
 

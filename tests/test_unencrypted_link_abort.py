@@ -38,6 +38,14 @@ def _coordinator(results, smp_ok):
         return 10
     c._start_all_notifications = subscribe_all
     c._process_results = lambda r: {}
+    # What the setup does around the read burst, none of it under test.
+    c._pressure_tried_on_link = set()
+
+    async def nothing():
+        return None
+    c._select_routine_records = nothing
+    c._set_handle_clock = nothing
+    c._start_backfill = lambda: None
     c.async_set_updated_data = lambda d: None
     return c
 

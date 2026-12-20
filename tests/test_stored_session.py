@@ -392,9 +392,17 @@ def test_the_handle_clock_places_a_session_found_later():
     # to: a session that ran 160 s finished 11093 s ago.
     assert 11090 < age.total_seconds() - 160 < 11100
 
-    # Watching it happen beats any calculation - but the state is still the
-    # start, so it is one session back from now rather than now.
-    started_at, source = coordinator._session_started_at(record, witnessed=True)
+    # Watched or not, the stamp places it: a session end seen on the link
+    # need not be this record's.
+    watched, source = coordinator._session_started_at(record, witnessed=True)
+    assert source == "handle_clock"
+    assert abs((datetime.fromisoformat(watched)
+                - datetime.fromisoformat(started_at)).total_seconds()) < 2
+
+    # Only a record the stamp cannot place is counted back from the end -
+    # and the state is still the start, one session back from now.
+    unplaced = {**record, "handle_clock": None}
+    started_at, source = coordinator._session_started_at(unplaced, witnessed=True)
     assert source == "session_end"
     since = (datetime.now(timezone.utc)
              - datetime.fromisoformat(started_at)).total_seconds()
@@ -442,7 +450,7 @@ def _coordinator_with(record):
     c.address = "AA:BB:CC:DD:EE:FF"
     c._use_condor = False
     c.asked = []
-    c._start_session_end_task = lambda session_id=None, witnessed=True: (
+    c._start_session_end_task = lambda session_id=None, witnessed=True, ended_at=None: (
         c.asked.append((session_id, witnessed))
     )
     c._place_attempts = {}
@@ -538,7 +546,7 @@ def test_an_outrun_record_keeps_its_own_time():
     _, source = coordinator._session_started_at(record, witnessed=False)
     assert source == "handle_clock"
     _, live_source = coordinator._session_started_at(record, witnessed=True)
-    assert live_source == "session_end", "a current record still dates to now"
+    assert live_source == "handle_clock", "the stamp wins over a seen end"
 
 
 # ── The Kids handle ─────────────────────────────────────────────────────────
@@ -739,7 +747,7 @@ def test_a_session_in_progress_is_not_interrupted_by_a_backfill():
     c._use_condor = False
     c.asked = []
     c._place_attempts = {}
-    c._start_session_end_task = lambda session_id=None, witnessed=True: (
+    c._start_session_end_task = lambda session_id=None, witnessed=True, ended_at=None: (
         c.asked.append(session_id))
     parsed = {"latest_session_id": 335}
 
@@ -762,7 +770,7 @@ def test_a_record_whose_time_cannot_be_placed_is_not_chased_forever():
     c._use_condor = False
     c.asked = []
     c._place_attempts = {}
-    c._start_session_end_task = lambda session_id=None, witnessed=True: (
+    c._start_session_end_task = lambda session_id=None, witnessed=True, ended_at=None: (
         c.asked.append(session_id))
     parsed = {"latest_session_id": 335}
 
@@ -930,6 +938,36 @@ def test_a_second_session_does_not_inherit_the_first_one_s_duration():
     assert ended["last_session"]["duration"] == 22
 
 
+def test_a_touch_up_does_not_take_the_timer_left_standing():
+    """Captured on a Prestige: the timer kept 160 after the session, and the
+    touch-up six seconds later still read it until the handle reset it to 1
+    two seconds in. Filed as 160, the touch-up passed for the session before.
+    """
+    c = _bare_coordinator()
+    old = {"brushing_state": "off", "brushing_time": 0}
+    for elapsed in range(1, 161):
+        new = {"brushing_state": "on", "brushing_time": elapsed}
+        c._track_session(old, new)
+        old = new
+    ended = {"brushing_state": "off", "brushing_time": 160}
+    c._track_session(old, ended)
+    c._file_observed_session(ended)
+    assert ended["last_session"]["duration"] == 160
+    # The touch-up: on, the timer still 160, then 1..12, then off.
+    old = ended
+    new = {"brushing_state": "on", "brushing_time": 160}
+    c._track_session(old, new)
+    old = new
+    for elapsed in range(1, 13):
+        new = {"brushing_state": "on", "brushing_time": elapsed}
+        c._track_session(old, new)
+        old = new
+    touch = {"brushing_state": "off", "brushing_time": 12}
+    c._track_session(old, touch)
+    c._file_observed_session(touch)
+    assert touch["last_session"]["duration"] == 12
+
+
 def test_nothing_watched_means_nothing_written():
     """Connecting mid-session, or readings that never arrived.
 
@@ -991,7 +1029,7 @@ def test_a_kids_session_end_is_noticed_through_handle_state():
     """
     c = _bare_coordinator()
     c.asked = []
-    c._start_session_end_task = lambda session_id=None, witnessed=True: (
+    c._start_session_end_task = lambda session_id=None, witnessed=True, ended_at=None: (
         c.asked.append((session_id, witnessed)))
     seeded = {"brushing_state": None, "brushing_state_value": None}
     old = {**seeded, "handle_state_value": HANDLE_STATE_RUNNING}
@@ -1013,7 +1051,7 @@ class _Handle:
         self.record = record
         self.asked = 0
 
-    async def fetch_stored_session(self, session_id=None):
+    async def fetch_stored_session(self, session_id=None, with_pressure=False, abort=None):
         self.asked += 1
         return dict(self.record) if self.record else None
 

@@ -15,6 +15,7 @@ from .const import (
     CONF_ADDRESS,
     CONF_TRANSPORT_TYPE,
     TRANSPORT_ESP_BRIDGE,
+    TRANSPORT_MQTT_GATEWAY,
     CONF_ESP_DEVICE_NAME,
     CONF_DEVICE_NAME,
     CONF_AREA,
@@ -46,6 +47,9 @@ class PhilipsSonicareEntity(CoordinatorEntity[PhilipsSonicareCoordinator]):
         self._is_esp_bridge = (
             entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_ESP_BRIDGE
         )
+        self._is_mqtt_gateway = (
+            entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_MQTT_GATEWAY
+        )
 
         stored_name = entry.data.get(CONF_DEVICE_NAME)
         if stored_name:
@@ -55,6 +59,9 @@ class PhilipsSonicareEntity(CoordinatorEntity[PhilipsSonicareCoordinator]):
             # label so existing installs aren't renamed.
             model = coordinator.data.get("model_number") if coordinator.data else None
             name = f"Philips Sonicare {model}" if model else "Philips Sonicare"
+        # Kept for the sub-device names below: reading it back from the
+        # DeviceInfo by key is deprecated since HA 2026.12.
+        self._device_name = name
 
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, self._device_id)},
@@ -97,7 +104,7 @@ class PhilipsSonicareEntity(CoordinatorEntity[PhilipsSonicareCoordinator]):
             return True
 
         # Never seen (fresh install): fall back to reachability
-        if self._is_esp_bridge:
+        if self._is_esp_bridge or self._is_mqtt_gateway:
             return self.coordinator.transport.is_connected
         return async_last_service_info(self.hass, self._device_id) is not None
 
@@ -115,13 +122,12 @@ class PhilipsBrushHeadEntity(PhilipsSonicareEntity):
         # the trailing words follow the interface language (e.g. "… Bürstenkopf"
         # on a German setup) instead of staying English. The parent name rides
         # along as a placeholder — the base class always populates it.
-        parent_name = self._attr_device_info.get("name") or "Philips Sonicare"
+        parent_name = self._device_name
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, f"{self._device_id}_brushhead")},
             manufacturer="Philips",
             translation_key="brush_head",
             translation_placeholders={"device_name": parent_name},
-            via_device=(DOMAIN, self._device_id),
         )
 
 
@@ -142,14 +148,13 @@ class PhilipsConnectionEntity(PhilipsSonicareEntity):
     ) -> None:
         super().__init__(coordinator, entry)
         # Same translated-name treatment as the Brush Head sub-device above.
-        parent_name = self._attr_device_info.get("name") or "Philips Sonicare"
+        parent_name = self._device_name
         manufacturer = "Espressif" if self._is_esp_bridge else "Home Assistant"
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, f"{self._device_id}_bridge")},
             manufacturer=manufacturer,
             translation_key="connection",
             translation_placeholders={"device_name": parent_name},
-            via_device=(DOMAIN, self._device_id),
         )
 
     @property

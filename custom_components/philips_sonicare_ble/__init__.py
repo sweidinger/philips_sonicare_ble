@@ -1,11 +1,16 @@
 # custom_components/philips_sonicare/__init__.py
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 import voluptuous as vol
 
+import homeassistant.helpers.config_validation as cv
+from homeassistant.util import dt as dt_util
+
+from homeassistant.components.bluetooth import async_rediscover_address
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse, callback
@@ -16,21 +21,33 @@ from homeassistant.helpers import (
 )
 
 from .const import (
+    HANDLE_CLOCK_DATE_MIN,
     DOMAIN,
     CONF_ADDRESS,
     CONF_AREA,
     CONF_SERVICES,
+    CONDOR_PORT_BRUSHHEAD,
+    CONDOR_PORT_SENSORDATA,
+    CONDOR_PORT_SESSIONSTORAGE,
+    condor_serves_port,
+    supports_stored_sessions,
+    learned_condor_ports,
     CONF_TRANSPORT_TYPE,
     TRANSPORT_ESP_BRIDGE,
+    TRANSPORT_MQTT_GATEWAY,
     CONF_ESP_DEVICE_NAME,
     CONF_ESP_BRIDGE_ID,
+    CONF_BOND_ADDRESS,
+    CONF_PENDING_IDENTITY,
     CONF_PIPELINED_READS,
+    CONF_BLUETOOTH_ADAPTER,
     DEFAULT_PIPELINED_READS,
     CHAR_SERVICE_MAP,
     SVC_CONDOR,
 )
+from . import capture
 from .coordinator import PhilipsSonicareCoordinator, async_remove_stored_data
-from .helpers import esphome_service_id
+from .helpers import async_get_own_device, esphome_service_id
 from .transport import (
     BleakTransport,
     EspBridgeTransport,
@@ -52,7 +69,11 @@ PLATFORMS = [
 SERVICE_READ_CHARACTERISTIC = "read_characteristic"
 SERVICE_WRITE_CHARACTERISTIC = "write_characteristic"
 SERVICE_FORCE_WAKE = "force_wake"
-SERVICE_RESYNC_SESSIONS = "resync_sessions"
+SERVICE_CAPTURE_GATT = "capture_gatt"
+SERVICE_SET_CLOCK_BASIS = "set_clock_basis"
+SERVICE_ESTIMATE_RUN = "estimate_run"
+SERVICE_GET_SESSIONS = "get_sessions"
+SERVICE_SET_DATE_SKEW = "set_date_skew"
 
 
 def _get_coordinator(hass: HomeAssistant, entry_id: str | None):
@@ -119,20 +140,47 @@ def _async_link_via_esp_device(hass: HomeAssistant, entry: ConfigEntry) -> None:
     device_id = entry.data.get(CONF_ADDRESS) or esp_device_name
 
     # Link Sonicare toothbrush device → ESPHome device
-    sonicare_device = dev_reg.async_get_device(
-        identifiers={(DOMAIN, device_id)}
-    )
+    sonicare_device = async_get_own_device(dev_reg, device_id, entry.entry_id)
     if sonicare_device:
         dev_reg.async_update_device(sonicare_device.id, via_device_id=esp_device.id)
         _LOGGER.info("Linked Sonicare device to ESP bridge '%s'", esp_device_name)
 
     # Link ESP Bridge sub-device → ESPHome device
-    bridge_device = dev_reg.async_get_device(
-        identifiers={(DOMAIN, f"{device_id}_bridge")}
+    bridge_device = async_get_own_device(
+        dev_reg, f"{device_id}_bridge", entry.entry_id
     )
     if bridge_device:
         dev_reg.async_update_device(bridge_device.id, via_device_id=esp_device.id)
         _LOGGER.info("Linked Bridge sub-device to ESP '%s'", esp_device_name)
+
+
+def _async_link_sub_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Hang the Brush Head and Connection sub-devices under the brush.
+
+    DeviceInfo(via_device=…) is deprecated since HA 2026.8 and its replacement,
+    via_device_id, needs the parent's registry id — which the entities cannot
+    know when they are built. The devices exist once the platforms are set up,
+    so the link is made here instead. Only an unset link is filled: the ESP
+    bridge path moves the Connection device under the ESPHome node, and that
+    must survive a restart.
+    """
+    device_id = entry.data.get(
+        CONF_ADDRESS, entry.data.get(CONF_ESP_DEVICE_NAME, "unknown")
+    )
+    dev_reg = dr.async_get(hass)
+    main_device = async_get_own_device(dev_reg, device_id, entry.entry_id)
+    if main_device is None:
+        _LOGGER.debug(
+            "Sonicare device '%s' not in registry, sub-devices left unlinked",
+            device_id,
+        )
+        return
+    for suffix in ("_brushhead", "_bridge"):
+        sub_device = async_get_own_device(
+            dev_reg, f"{device_id}{suffix}", entry.entry_id
+        )
+        if sub_device is not None and sub_device.via_device_id is None:
+            dev_reg.async_update_device(sub_device.id, via_device_id=main_device.id)
 
 
 def _async_apply_yaml_area(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -154,7 +202,7 @@ def _async_apply_yaml_area(hass: HomeAssistant, entry: ConfigEntry) -> None:
         return
 
     dev_reg = dr.async_get(hass)
-    device = dev_reg.async_get_device(identifiers={(DOMAIN, device_id)})
+    device = async_get_own_device(dev_reg, device_id, entry.entry_id)
     if device is None:
         return
 
@@ -177,6 +225,102 @@ def _async_apply_yaml_area(hass: HomeAssistant, entry: ConfigEntry) -> None:
         _LOGGER.info(
             "Applied YAML area '%s' to sub-device '%s'", area_name, sub_device.name
         )
+
+
+# Entities that exist on Condor only when the handle serves a given port.
+# Suffixes are the unique-id tails the platforms build from the device id.
+_BRUSHHEAD_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("sensor", "brushhead_wear"),
+    ("sensor", "brushhead_usage"),
+    ("sensor", "brushhead_limit"),
+    ("sensor", "brushhead_serial"),
+    ("sensor", "brushhead_ring_id"),
+    ("sensor", "brushhead_nfc_version"),
+    ("sensor", "brushhead_sessions_left"),
+    ("binary_sensor", "brushhead_counterfeit"),
+)
+_SENSORDATA_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("sensor", "pressure_state"),
+    ("sensor", "temperature"),
+)
+
+
+@callback
+def _async_drop_unserved_condor_entities(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Remove registry rows for Condor ports this handle does not serve.
+
+    Without this, an entity that stops being created just lingers as an
+    orphan: present in the registry, never written to, indistinguishable from
+    one waiting for data.
+
+    Every gate here defaults to "serves it" while no port list has been
+    learned. That is the opposite default from the platforms for
+    ``SessionStorage`` — deliberately, because the two sides fail safe in
+    opposite directions: not creating an entity is reversible, removing one
+    is not.
+    """
+    services = {s.lower() for s in entry.data.get(CONF_SERVICES, [])}
+    if SVC_CONDOR.lower() not in services:
+        return
+    ports = learned_condor_ports(entry.data)
+    model = entry.data.get("model") or ""
+
+    unserved: list[tuple[str, str]] = []
+    drop_brushhead_device = not condor_serves_port(
+        ports, CONDOR_PORT_BRUSHHEAD, default=True
+    )
+    if drop_brushhead_device:
+        unserved.extend(_BRUSHHEAD_ENTITIES)
+    if not condor_serves_port(ports, CONDOR_PORT_SENSORDATA, default=True):
+        unserved.extend(_SENSORDATA_ENTITIES)
+    if not condor_serves_port(ports, CONDOR_PORT_SESSIONSTORAGE, default=True):
+        # The session counter only ever comes from this port. The latest-id
+        # sensor has a second source — a Kids handle keeps the records without
+        # a storage service — so it survives where that fallback applies.
+        unserved.append(("sensor", "session_count"))
+        if not supports_stored_sessions(model, services):
+            unserved.append(("sensor", "latest_session_id"))
+
+    if not unserved:
+        return
+
+    ent_reg = er.async_get(hass)
+    device_id = entry.data.get(
+        CONF_ADDRESS, entry.data.get(CONF_ESP_DEVICE_NAME, "unknown")
+    )
+    for platform, suffix in unserved:
+        entity_id = ent_reg.async_get_entity_id(
+            platform, DOMAIN, f"{device_id}_{suffix}"
+        )
+        if entity_id:
+            ent_reg.async_remove(entity_id)
+            _LOGGER.debug("Removed %s: the handle does not serve its port", entity_id)
+
+    if drop_brushhead_device:
+        _async_drop_brushhead_subdevice(hass, entry, device_id)
+
+
+@callback
+def _async_drop_brushhead_subdevice(
+    hass: HomeAssistant, entry: ConfigEntry, device_id: str
+) -> None:
+    """Remove the now-empty Brush Head sub-device.
+
+    Home Assistant only prunes devices that nothing references, and this one
+    is still referenced by the config entry — so dropping its last entity
+    would otherwise leave an empty sub-device sitting under the handle.
+    """
+    dev_reg = dr.async_get(hass)
+    device = async_get_own_device(dev_reg, f"{device_id}_brushhead", entry.entry_id)
+    if device is None:
+        return
+    dev_reg.async_remove_device(device.id)
+    _LOGGER.debug(
+        "Removed the Brush Head sub-device: handle does not serve the %s port",
+        CONDOR_PORT_BRUSHHEAD,
+    )
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -230,8 +374,113 @@ def _async_migrate_drop_condor_classic_sensors(
             )
 
 
+@callback
+def _async_migrate_to_identity(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Re-key an ESP bridge entry from its bond address to the brush's identity.
+
+    The coordinator records the identity as pending once a bridge (firmware
+    1.15.0+) reports one that differs from the entry's address, which is the
+    bond address of a brush with a rotating address. Here, before any
+    platform registers its entities, the entities, devices and the entry move
+    to the identity: entity_ids stay, so history, names and areas carry over.
+    Everything is checked first; on any collision nothing changes.
+    """
+    identity = entry.data.get(CONF_PENDING_IDENTITY)
+    old = entry.data.get(CONF_ADDRESS)
+    if not identity:
+        return
+    data = dict(entry.data)
+    data.pop(CONF_PENDING_IDENTITY)
+    if not old or identity.upper() == old.upper():
+        hass.config_entries.async_update_entry(entry, data=data)
+        return
+
+    def _rekey(value: str) -> str | None:
+        if value == old:
+            return identity
+        if value.startswith(f"{old}_"):
+            return identity + value[len(old):]
+        return None
+
+    def _give_up(reason: str) -> None:
+        # Drop the pending identity, or every setup would try again; the
+        # entry keeps working on its bond address.
+        _LOGGER.warning(
+            "%s: not switching to the toothbrush identity %s: %s",
+            old, identity, reason,
+        )
+        hass.config_entries.async_update_entry(entry, data=data)
+
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if other.entry_id != entry.entry_id and other.unique_id == identity:
+            _give_up(f"entry '{other.title}' already uses it")
+            return
+
+    ent_reg = er.async_get(hass)
+    entity_moves: list[tuple[str, str]] = []
+    for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        new_uid = _rekey(ent.unique_id)
+        if new_uid is None:
+            continue
+        if ent_reg.async_get_entity_id(ent.domain, DOMAIN, new_uid):
+            _give_up(f"an entity with unique_id {new_uid} exists")
+            return
+        entity_moves.append((ent.entity_id, new_uid))
+
+    dev_reg = dr.async_get(hass)
+    device_moves: list[tuple[str, set, set]] = []
+    for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+        identifiers = {
+            (domain, _rekey(value) or value) if domain == DOMAIN else (domain, value)
+            for domain, value in device.identifiers
+        }
+        connections = {
+            (kind, identity)
+            if kind == dr.CONNECTION_BLUETOOTH and value.upper() == old.upper()
+            else (kind, value)
+            for kind, value in device.connections
+        }
+        if identifiers == device.identifiers and connections == device.connections:
+            continue
+        for identifier in identifiers - device.identifiers:
+            taken = async_get_own_device(dev_reg, identifier[1], entry.entry_id)
+            if taken is not None and taken.id != device.id:
+                _give_up(f"a device with identifier {identifier[1]} exists")
+                return
+        device_moves.append((device.id, identifiers, connections))
+
+    for entity_id, new_uid in entity_moves:
+        ent_reg.async_update_entity(entity_id, new_unique_id=new_uid)
+    for device_id, identifiers, connections in device_moves:
+        dev_reg.async_update_device(
+            device_id, new_identifiers=identifiers, new_connections=connections
+        )
+
+    from homeassistant.helpers import issue_registry as ir
+
+    # The repair issues are keyed by the address; their checks re-create
+    # them under the identity if they still apply.
+    ir.async_delete_issue(
+        hass, DOMAIN, f"esp_bridge_rotating_address_{old.lower()}"
+    )
+    ir.async_delete_issue(hass, DOMAIN, f"brushhead_counterfeit_{old}")
+    ir.async_delete_issue(
+        hass, DOMAIN, f"stock_proxy_encryption_{old.lower()}"
+    )
+
+    data[CONF_ADDRESS] = identity
+    data.setdefault(CONF_BOND_ADDRESS, old)
+    hass.config_entries.async_update_entry(entry, unique_id=identity, data=data)
+    _LOGGER.info(
+        "%s: switched to the toothbrush identity %s (%d entities, %d devices)",
+        old, identity, len(entity_moves), len(device_moves),
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Philips Sonicare from a config entry."""
+    if entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_ESP_BRIDGE:
+        _async_migrate_to_identity(hass, entry)
     address = entry.data.get("address", "")
     transport_type = entry.data.get(CONF_TRANSPORT_TYPE)
 
@@ -247,8 +496,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 CONF_PIPELINED_READS, DEFAULT_PIPELINED_READS
             ),
         )
+    elif transport_type == TRANSPORT_MQTT_GATEWAY:
+        from .mqtt_transport import MqttGatewayTransport
+
+        transport = MqttGatewayTransport(hass, address)
     else:
-        transport = BleakTransport(hass, address)
+        transport = BleakTransport(
+            hass,
+            address,
+            bluetooth_adapter=lambda: entry.options.get(CONF_BLUETOOTH_ADAPTER),
+            bond_address=entry.data.get(CONF_BOND_ADDRESS),
+        )
 
     coordinator = PhilipsSonicareCoordinator(hass, entry, transport)
 
@@ -262,7 +520,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_load_stored_data()
     coordinator.async_set_updated_data(coordinator.data or {})
 
+    _async_drop_unserved_condor_entities(hass, entry)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    _async_link_sub_devices(hass, entry)
 
     # Link device to ESP bridge in device registry
     if transport_type == TRANSPORT_ESP_BRIDGE:
@@ -387,6 +649,146 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             supports_response=SupportsResponse.ONLY,
         )
 
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_DATE_SKEW):
+        async def handle_set_date_skew(call: ServiceCall) -> ServiceResponse:
+            """Move the starts of sessions stamped on a clock set wrong."""
+            coord = _get_coordinator(hass, call.data.get("entry_id"))
+            if not coord:
+                return {"status": "no_device"}
+            first, last = call.data["first_session"], call.data["last_session"]
+            if last < first:
+                return {"status": "bad_range"}
+            return coord.add_date_skew(call.data["offset"], first, last)
+
+        hass.services.async_register(
+            DOMAIN, SERVICE_SET_DATE_SKEW, handle_set_date_skew,
+            schema=vol.Schema({
+                vol.Optional("entry_id"): str,
+                vol.Required("offset"): vol.All(
+                    vol.Coerce(int), vol.Range(min=-86400, max=86400)
+                ),
+                vol.Required("first_session"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Required("last_session"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+            }),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_ESTIMATE_RUN):
+        async def handle_estimate_run(call: ServiceCall) -> ServiceResponse:
+            """Date a run of held sessions from an estimated start.
+
+            For a count that restarted from zero and was never read: no
+            reading places it, but where it lay can be worked out from
+            elsewhere. Its sessions are marked as estimated.
+            """
+            coord = _get_coordinator(hass, call.data.get("entry_id"))
+            if not coord:
+                return {"status": "no_device"}
+            first, last = call.data["first_session"], call.data["last_session"]
+            if last < first:
+                return {"status": "bad_range"}
+            # Without a zone, the time is Home Assistant's own.
+            started_at = dt_util.as_utc(call.data["started_at"]).timestamp()
+            return coord.estimate_run(first, last, started_at)
+
+        hass.services.async_register(
+            DOMAIN, SERVICE_ESTIMATE_RUN, handle_estimate_run,
+            schema=vol.Schema({
+                vol.Optional("entry_id"): str,
+                vol.Required("first_session"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Required("last_session"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Required("started_at"): cv.datetime,
+            }),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_CLOCK_BASIS):
+        async def handle_set_clock_basis(call: ServiceCall) -> ServiceResponse:
+            """Date held sessions by a reading of the handle's count.
+
+            For a handle whose clock was set to the date by something else
+            before this integration read its count: the sessions stamped on
+            that count are held without a start until the reading is known.
+            """
+            coord = _get_coordinator(hass, call.data.get("entry_id"))
+            if not coord:
+                return {"status": "no_device"}
+            if not coord.keeps_history:
+                return {"status": "no_history"}
+            # Without a zone, the time is Home Assistant's own.
+            read_at = dt_util.as_utc(call.data["read_at"])
+            placed = coord.add_clock_basis(
+                call.data["clock"], int(read_at.timestamp()),
+                call.data["up_to_session"],
+            )
+            return {"status": "ok", "address": coord.address, "placed": placed}
+
+        hass.services.async_register(
+            DOMAIN, SERVICE_SET_CLOCK_BASIS, handle_set_clock_basis,
+            schema=vol.Schema({
+                vol.Optional("entry_id"): str,
+                vol.Required("clock"): vol.All(
+                    vol.Coerce(int), vol.Range(min=0, max=HANDLE_CLOCK_DATE_MIN - 1)
+                ),
+                vol.Required("read_at"): cv.datetime,
+                vol.Required("up_to_session"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+            }),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_GET_SESSIONS):
+        async def handle_get_sessions(call: ServiceCall) -> ServiceResponse:
+            """Return the brushing sessions held in the session history.
+
+            Every one with a start, oldest first - the sensor lists only the
+            newest. For a chart or a card over more than a few days.
+            """
+            entry_id = call.data.get("entry_id")
+            entity_id = call.data.get("entity_id")
+            if entity_id:
+                # Any entity of the brush names it: easier to look up than
+                # the entry id, and a chart already shows one of them.
+                ent = er.async_get(hass).async_get(entity_id)
+                if ent is None or ent.platform != DOMAIN or not ent.config_entry_id:
+                    return {"status": "no_device", "sessions": []}
+                entry_id = ent.config_entry_id
+            if entry_id and entry_id not in hass.data.get(DOMAIN, {}):
+                # Not the first entry instead: another brush's sessions
+                # would pass for the ones asked for.
+                return {"status": "no_device", "sessions": []}
+            if not entry_id and len(hass.data.get(DOMAIN, {})) > 1:
+                # Nothing names the brush and there is more than one: the
+                # first one's sessions would pass for whichever was meant.
+                return {"status": "ambiguous", "sessions": []}
+            coord = _get_coordinator(hass, entry_id)
+            if not coord:
+                return {"status": "no_device", "sessions": []}
+            if not coord.keeps_history:
+                return {"status": "no_history", "address": coord.address,
+                        "entry_id": coord.entry.entry_id, "sessions": []}
+            start = call.data.get("start")
+            end = call.data.get("end")
+            return {
+                "status": "ok",
+                "address": coord.address,
+                "entry_id": coord.entry.entry_id,
+                "sessions": coord.history.between(
+                    dt_util.as_utc(start) if start else None,
+                    dt_util.as_utc(end) if end else None,
+                ),
+            }
+
+        hass.services.async_register(
+            DOMAIN, SERVICE_GET_SESSIONS, handle_get_sessions,
+            schema=vol.Schema({
+                vol.Exclusive("entry_id", "brush"): str,
+                vol.Exclusive("entity_id", "brush"): cv.entity_id,
+                vol.Optional("start"): cv.datetime,
+                vol.Optional("end"): cv.datetime,
+            }),
+            supports_response=SupportsResponse.ONLY,
+        )
+
     if not hass.services.has_service(DOMAIN, SERVICE_FORCE_WAKE):
         async def handle_force_wake(call: ServiceCall) -> ServiceResponse:
             """Manually trigger the coordinator wake path.
@@ -422,49 +824,102 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             supports_response=SupportsResponse.ONLY,
         )
 
-    if not hass.services.has_service(DOMAIN, SERVICE_RESYNC_SESSIONS):
-        async def handle_resync_sessions(call: ServiceCall) -> ServiceResponse:
-            """Fetch stored sessions again, starting at a given number.
-
-            Moves the persisted catch-up mark back so every session from
-            ``from_session_id`` up to the newest is fetched and announced
-            once more - for sessions that were missed before catching up
-            existed, or skipped. Runs straight away when the handle is
-            connected, otherwise on its next connect. Sessions already in
-            the calendar are announced again; whatever files them is
-            expected to skip duplicates.
-            """
-            coord = _get_coordinator(hass, call.data.get("entry_id"))
-            if not coord:
-                return {"status": "no_device"}
-            first = int(call.data["from_session_id"])
-            data = dict(coord.data or {})
-            latest = data.get("latest_session_id")
-            if isinstance(latest, int) and first > latest:
-                return {"status": "error",
-                        "error": f"newest session is {latest}, nothing from {first}"}
-            data["synced_session_id"] = first - 1
-            coord._sync_failures.clear()
-            coord.async_set_updated_data(data)
-            if isinstance(latest, int):
-                coord._sync_target = latest
-            now = bool(coord.transport.is_connected and isinstance(latest, int))
-            if now:
-                coord._schedule_sync()
-            _LOGGER.info(
-                "%s: re-fetching stored sessions from %d (%s)", coord.address,
-                first, "now" if now else "on the next connect",
+    if not hass.services.has_service(DOMAIN, SERVICE_CAPTURE_GATT):
+        async def handle_capture_gatt(call: ServiceCall) -> ServiceResponse:
+            """Capture the GATT table plus all readable values as a fixture."""
+            entry_id = call.data.get("entry_id")
+            entries = hass.data.get(DOMAIN, {})
+            if entry_id:
+                if entry_id not in entries:
+                    return {"status": "no_device", "reason": "unknown_entry_id"}
+                coord = entries[entry_id]["coordinator"]
+            else:
+                # Without an entry_id: the first entry, a connected one first
+                candidates = [
+                    e["coordinator"] for e in entries.values()
+                    if hasattr(e["coordinator"].transport, "list_gatt_table")
+                ]
+                if not candidates:
+                    return {"status": "no_device"}
+                coord = next(
+                    (c for c in candidates if c.transport.is_connected), candidates[0]
+                )
+            transport = coord.transport
+            chosen = {"entry_id": coord.entry.entry_id, "title": coord.entry.title}
+            if not hasattr(transport, "list_gatt_table"):
+                return {"status": "not_supported", **chosen}
+            if not transport.is_connected:
+                return {"status": "not_connected", **chosen}
+            if transport.prefer_listed_services:
+                # Another capture of this brush is still reading
+                return {"status": "busy", **chosen}
+            transport.prefer_listed_services = True
+            try:
+                services = await transport.list_gatt_table()
+                if not services:
+                    return {
+                        "status": "error",
+                        "reason": transport.last_list_error or "bridge_too_old_or_no_answer",
+                        **chosen,
+                    }
+                readable = capture.readable_chars(services)
+                values = await capture.async_read_values(transport, readable)
+            finally:
+                transport.prefer_listed_services = False
+            incomplete = [s["uuid"] for s in services if s.get("chars_error")]
+            missing = sum(1 for u in readable if values.get(u) is None)
+            if readable and missing == len(readable):
+                # Nothing read at all (brush gone mid-capture): no file
+                return {
+                    "status": "not_connected" if not transport.is_connected else "no_data",
+                    **chosen,
+                }
+            snapshot = capture.build_snapshot(
+                services,
+                values,
+                source=coord.adapter_type,
+                addresses=[
+                    coord.address,
+                    coord.entry.data.get(CONF_BOND_ADDRESS),
+                    coord.entry.data.get(CONF_PENDING_IDENTITY),
+                    getattr(transport, "_detected_mac", None),
+                    getattr(transport, "_bond_address", None),
+                ],
             )
-            return {"status": "ok", "from_session_id": first,
-                    "to_session_id": latest, "started_now": now}
+            model = snapshot["device_info"].get("Model Number") or coord.entry.data.get("model")
+            filename = "philips_sonicare_capture_{}.json".format(
+                "".join(c for c in (model or "") if c.isalnum()) or "unknown"
+            )
+            path = hass.config.path(filename)
+
+            def _write() -> None:
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(snapshot, fh, indent=2, ensure_ascii=False)
+                    fh.write("\n")
+
+            response: dict[str, Any] = {
+                **chosen,
+                "status": "ok" if not missing and not incomplete else "partial",
+                "unreadable": missing,
+                # services whose characteristics the bridge could not list
+                "incomplete_services": incomplete,
+                "file": path,
+                "capture": snapshot,
+            }
+            try:
+                await hass.async_add_executor_job(_write)
+            except OSError as err:
+                _LOGGER.warning("Could not write GATT capture to %s: %s", path, err)
+                response["file"] = None
+                response["write_error"] = str(err)
+            else:
+                _LOGGER.info("GATT capture written to %s", path)
+            return response
 
         hass.services.async_register(
-            DOMAIN, SERVICE_RESYNC_SESSIONS, handle_resync_sessions,
-            schema=vol.Schema({
-                vol.Required("from_session_id"): vol.All(vol.Coerce(int), vol.Range(min=0)),
-                vol.Optional("entry_id"): str,
-            }),
-            supports_response=SupportsResponse.OPTIONAL,
+            DOMAIN, SERVICE_CAPTURE_GATT, handle_capture_gatt,
+            schema=vol.Schema({vol.Optional("entry_id"): str}),
+            supports_response=SupportsResponse.ONLY,
         )
 
     _LOGGER.info("Philips Sonicare integration loaded - device: %s", address)
@@ -488,15 +943,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             SERVICE_READ_CHARACTERISTIC,
             SERVICE_WRITE_CHARACTERISTIC,
             SERVICE_FORCE_WAKE,
-            SERVICE_RESYNC_SESSIONS,
+            SERVICE_CAPTURE_GATT,
+            SERVICE_SET_CLOCK_BASIS,
+            SERVICE_ESTIMATE_RUN,
+            SERVICE_GET_SESSIONS,
+            SERVICE_SET_DATE_SKEW,
         ):
             if hass.services.has_service(DOMAIN, svc):
                 hass.services.async_remove(DOMAIN, svc)
-
-    # Allow re-discovery for direct BLE devices
-    if entry.data.get(CONF_TRANSPORT_TYPE) != TRANSPORT_ESP_BRIDGE:
-        from homeassistant.components.bluetooth import async_rediscover_address
-        async_rediscover_address(hass, entry.data["address"])
 
     _LOGGER.info("Unloading Philips Sonicare integration finished")
     return True
@@ -522,10 +976,44 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     Both branches are best-effort. If the ESP is offline or D-Bus is
     unreachable we log and return quietly — HA will delete the entry
     regardless of what this returns.
+
+    Afterwards the brush is offered for Bluetooth discovery again.
     """
     await async_remove_stored_data(hass, entry.entry_id)
 
+    # The rotating-address issue belongs to this entry's bond; with the entry
+    # gone, nothing would ever re-check and clear it.
+    if address := entry.data.get(CONF_ADDRESS):
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(
+            hass, DOMAIN, f"esp_bridge_rotating_address_{address.lower()}"
+        )
+        # Same for the proxy-encryption issue (#52): its coordinator is gone.
+        ir.async_delete_issue(
+            hass, DOMAIN, f"stock_proxy_encryption_{address.lower()}"
+        )
+
+    try:
+        await _async_release_bond(hass, entry)
+    finally:
+        # HA only re-offers a removed entry's device when the entry carries a
+        # Bluetooth discovery key, which a brush added by hand and removed in
+        # the same run never gets. Runs here rather than in
+        # async_unload_entry: the entry is already gone, so the next
+        # advertisement opens a fresh discovery instead of aborting as
+        # already configured — and a reload no longer triggers it.
+        if address := entry.data.get(CONF_ADDRESS) or entry.unique_id:
+            async_rediscover_address(hass, address)
+
+
+async def _async_release_bond(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop the transport's BLE bond for a removed entry (best effort)."""
     transport = entry.data.get(CONF_TRANSPORT_TYPE)
+
+    if transport == TRANSPORT_MQTT_GATEWAY:
+        # The bond lives on the gateway, not on this host.
+        return
 
     if transport == TRANSPORT_ESP_BRIDGE:
         esp_device_name = entry.data.get(CONF_ESP_DEVICE_NAME)
@@ -566,6 +1054,8 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         )
         return
     try:
+        # No adapter given: drop the bond on every local adapter — after
+        # a change of the Bluetooth adapter option there can be several.
         await async_remove_device(address)
     except Exception as err:  # noqa: BLE001 — removal must not fail
         _LOGGER.warning(

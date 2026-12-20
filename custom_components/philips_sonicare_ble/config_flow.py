@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -26,9 +28,14 @@ except ImportError:  # pragma: no cover — older cores + the pinned CI
     from homeassistant.config_entries import OptionsFlow as OptionsFlowWithReload
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import Event, callback
-from homeassistant.data_entry_flow import AbortFlow, FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult, section
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import http as ha_http
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from homeassistant.helpers.service_info.mqtt import MqttServiceInfo
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.util import dt as dt_util
 from homeassistant.util import language as language_util
@@ -44,11 +51,17 @@ from bleak_retry_connector import establish_connection as bleak_establish
 
 from .connection_paths import PREFERRED_SCANNER_AUTO
 from .const import (
+    BRIDGE_FIELD_IDENTITY_ADDRESS,
+    BRIDGE_FIELD_PEER_IDENTITY,
+    ROTATING_ADDRESS_ISSUE_URL,
     DOMAIN,
     CONF_SERVICES,
+    CONF_CONDOR_PORTS,
     CONF_TRANSPORT_TYPE,
     CONF_ESP_DEVICE_NAME,
     CONF_ESP_BRIDGE_ID,
+    CONF_BOND_ADDRESS,
+    CONF_PENDING_IDENTITY,
     CONF_DEVICE_NAME,
     CONF_AREA,
     CONF_NOTIFY_THROTTLE,
@@ -58,8 +71,11 @@ from .const import (
     CONF_SENSOR_TEMPERATURE,
     CONF_SENSOR_GYROSCOPE,
     CONF_WARN_COUNTERFEIT,
+    CONF_BLUETOOTH_ADAPTER,
+    BLUETOOTH_ADAPTER_AUTO,
     TRANSPORT_BLEAK,
     TRANSPORT_ESP_BRIDGE,
+    TRANSPORT_MQTT_GATEWAY,
     DEFAULT_NOTIFY_THROTTLE,
     DEFAULT_PIPELINED_READS,
     DEFAULT_SENSOR_PRESSURE,
@@ -86,17 +102,31 @@ from .const import (
 )
 from .helpers import esphome_service_id, is_bond_gated_profile
 from .transport import (
+    BleakTransport,
     EspBridgeTransport,
+    _cleanup_disconnected_client,
     async_unpair_bridge_slot,
+    bridge_bond_address,
+    bridge_identity,
     describe_available_paths,
+    describe_connectable_scanners,
     describe_connection_path,
+    fixed_scanner_client_class,
+    scanner_rssi,
+    watch_advertisements,
     is_local_bluez_connection,
+    local_adapter_source,
     slot_changed_at,
     UNPAIR_OK,
     UNPAIR_FAILED,
     UNPAIR_UNAVAILABLE,
 )
-from .exceptions import DeviceAsleepException, NotPairedException, TransportError
+from .exceptions import (
+    AdapterNotReceivingException,
+    DeviceAsleepException,
+    NotPairedException,
+    TransportError,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +134,111 @@ _LOGGER = logging.getLogger(__name__)
 def _is_hassio(hass) -> bool:
     """Check if Home Assistant is running on HAOS / Supervised."""
     return "hassio" in hass.config.components
+
+
+_ADAPTER_SECTION = "adapter"
+
+
+def _adapter_from_input(
+    user_input: dict[str, Any], fallback: str = BLUETOOTH_ADAPTER_AUTO
+) -> str:
+    """Adapter choice from a setup form — nested in its section, or flat.
+
+    ``fallback`` when the form had no adapter field (a single adapter, or
+    a re-entry with empty input): keep what was chosen before.
+    """
+    nested = user_input.get(_ADAPTER_SECTION)
+    if isinstance(nested, dict):
+        return nested.get(CONF_BLUETOOTH_ADAPTER, fallback)
+    return user_input.get(CONF_BLUETOOTH_ADAPTER, fallback)
+
+
+def _bluetooth_adapter_options(
+    hass, address: str, current: str
+) -> list[SelectOptionDict]:
+    """Automatic first, then every connectable scanner.
+
+    A saved scanner that is offline right now stays in the list, so
+    opening the options does not silently reset the choice.
+    """
+    options = [
+        SelectOptionDict(
+            value=BLUETOOTH_ADAPTER_AUTO, label="Chosen by Home Assistant"
+        )
+    ]
+    for scanner in describe_connectable_scanners(hass, address):
+        # Name the kind of path, in the same untranslated product names the
+        # dialog text uses — "hci0" alone does not say it is the local one.
+        kind = "Direct Bluetooth" if scanner["is_local"] else "Bluetooth proxy"
+        label = f"{scanner['name']} — {kind}"
+        if isinstance(scanner["rssi"], int):
+            label = f"{label}, {scanner['rssi']} dBm"
+        options.append(
+            SelectOptionDict(value=str(scanner["source"]), label=label)
+        )
+    if current != BLUETOOTH_ADAPTER_AUTO and current not in {
+        o["value"] for o in options
+    }:
+        options.append(SelectOptionDict(value=current, label=current))
+    return options
+
+
+def _brush_family(info: Any) -> str:
+    """Name a discovered brush by what its advertisement gives away.
+
+    Every adult brush advertises as "Philips Sonicare", so two of them are
+    told apart only by MAC. Kids models name themselves; the service UUID
+    in the scan response separates Condor from Classic. A scanner that
+    only listened passively has no scan response — then the name stays.
+    """
+    name = getattr(info, "name", None) or ""
+    if "kids" in name.lower():
+        return "Sonicare for Kids"
+    uuids = {u.lower() for u in (getattr(info, "service_uuids", None) or ())}
+    if SVC_CONDOR.lower() in uuids:
+        return "Sonicare (Condor)"
+    if SVC_SONICARE.lower() in uuids:
+        return "Sonicare (Classic)"
+    return name or "Philips Sonicare"
+
+
+def _via_label(paths: list[dict]) -> str:
+    """'via hci0' / 'via atom-lite (proxy)' for the strongest path, or ''."""
+    if not paths:
+        return ""
+    best = paths[0]
+    # Local scanner names carry the adapter MAC in parentheses; strip it.
+    via = str(best["name"]).split(" (")[0]
+    return f"via {via}" + ("" if best["is_local"] else " (proxy)")
+
+
+def _brush_label(hass, info: Any) -> str:
+    """'<family> · <MAC>' for discovery title and picker."""
+    return " · ".join([_brush_family(info), info.address])
+
+
+_MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+
+
+def _valid_identity(raw: object) -> str:
+    """An upper-case BLE address, or "" for anything else."""
+    value = raw.upper() if isinstance(raw, str) else ""
+    return value if _MAC_RE.match(value) and value != "00:00:00:00:00:00" else ""
+
+
+def _identity_row(text: dict[str, str], identity: str, mac: str) -> str:
+    """Extra table row with the identity the brush handed over at pairing.
+
+    Only shown when it differs from the address in the MAC row — for a brush
+    with a fixed address both are the same. The row continues the table, so
+    its line break comes from here: hassfest rejects leading whitespace in
+    the translation itself.
+    """
+    identity = (identity or "").upper()
+    if not identity or identity == (mac or "").upper():
+        return ""
+    row = text.get("error.identity_row", "")
+    return f"\n{row.replace('{identity}', identity)}" if row else ""
 
 
 def _alert(alert_type: str, text: str) -> str:
@@ -127,7 +262,7 @@ def _alert(alert_type: str, text: str) -> str:
 # The languages we ship translations for. Kept as a constant so the flow
 # needs no file access; tests/test_translation_coverage.py pins it against
 # the contents of translations/.
-_TRANSLATED_LANGUAGES = ("en", "de")
+_TRANSLATED_LANGUAGES = ("en", "de", "fr", "es", "uk")
 
 
 def _language_from_accept_header(header: str | None) -> str | None:
@@ -288,6 +423,36 @@ _CONDOR_FLOW_STALE_SECONDS = 120
 # prove the device is reachable; the brush only advertises every ~1-2 s while
 # awake, so a stricter window cleanly separates "awake now" from "asleep".
 _STALE_ADV_MAX_SECONDS = 15.0
+# How long setup waits for a sleeping brush to be switched on before it
+# reports "asleep" (same as the options flow's PAIR_ADVERTISEMENT_WAIT).
+SETUP_ADVERTISEMENT_WAIT = 45  # seconds
+# A progress task that fails at once (asleep, adapter not receiving, D-Bus
+# down) finishes before the progress dialog is up; the frontend then never
+# leaves the spinner.
+_PROGRESS_MIN_SECONDS = 1.0
+
+
+async def _at_least(start, seconds: float = _PROGRESS_MIN_SECONDS):
+    """Await ``start()``, but take at least ``seconds``.
+
+    Takes a callable, so no coroutine exists before the task runs.
+    """
+    started = time.monotonic()
+    try:
+        result = await start()
+    except asyncio.CancelledError:
+        raise  # the flow is gone — no reason to linger
+    except BaseException:
+        await _sleep_rest(started, seconds)
+        raise
+    await _sleep_rest(started, seconds)
+    return result
+
+
+async def _sleep_rest(started: float, seconds: float) -> None:
+    remaining = seconds - (time.monotonic() - started)
+    if remaining > 0:
+        await asyncio.sleep(remaining)
 
 # Standard BLE services to hide from display
 _STANDARD_BLE_SERVICES = {
@@ -451,11 +616,18 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovery_info: BluetoothServiceInfoBleak | None = None
         self._address: str | None = None
         self._name: str | None = None
+        self._mqtt_info: dict[str, Any] = {}
         self._fetched_data: dict[str, Any] | None = None
         self._pair_error: str | None = None
         self._transport_type: str = TRANSPORT_BLEAK
+        # Direct BLE only: the adapter picked before the first connect, so
+        # the probe — and its pairing — already runs through it.
+        self._bluetooth_adapter: str = BLUETOOTH_ADAPTER_AUTO
         self._esp_device_name: str | None = None
         self._esp_bridge_id: str = ""
+        # Address the bridge files the bond under; differs from _address
+        # (the identity) for a brush with a rotating address.
+        self._bond_address: str = ""
         self._esp_bridge_ids: list[str] = []
         self._bridge_info: dict[str, str] | None = None
         self._probed_bridges: dict[
@@ -478,6 +650,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # connects so a retry that never reaches the device keeps showing
         # the pairing dialog that matches the last known transport.
         self._probe_via_proxy: bool | None = None
+        # MAC of the local adapter that carried the last probe — bonds
+        # are per adapter, so bond checks and pairing must target it.
+        self._probe_adapter: str | None = None
         self._probe_proxy_name: str | None = None
         # Set when a probe read had to wait for SMP (encryption required).
         # Used to label BLE security on the proxy path, where the BlueZ
@@ -486,6 +661,13 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # One-shot marker: wait_pair just bonded the bridge, so the next
         # esp_bridge_status render acknowledges the success.
         self._just_paired: bool = False
+        # Set right after a successful D-Bus Pair(): skip the advertisement-age
+        # gate of the follow-up probe once (see _async_ensure_awake). Not the
+        # ESP bridge's _just_paired.
+        self._ble_just_paired: bool = False
+        # Set with _just_paired when the bridge reported a bond under a
+        # rotating address on a chip that cannot follow it (addr_res=ctrl).
+        self._paired_rpa_unsupported: bool = False
         # Set once the user picked an action for a bonded-but-unconfigured
         # slot, so re-entering the health check doesn't re-show the menu.
         self._slot_action_chosen: bool = False
@@ -563,6 +745,21 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:  # noqa: BLE001 — flow may have just finished
                 pass
 
+    async def _adopt_identity(self, identity: str | None) -> None:
+        """Key the entry on the identity a direct-BLE pairing revealed.
+
+        Same pattern as the bridge: the address is the identity, the
+        address the brush was found under is kept as bond_address. A brush
+        that already has an entry under its identity aborts here.
+        """
+        identity = _valid_identity(identity)
+        if not identity or identity == (self._address or "").upper():
+            return
+        self._bond_address = self._address or ""
+        self._address = identity
+        await self.async_set_unique_id(identity, raise_on_progress=False)
+        self._abort_if_already_configured()
+
     def _abort_if_already_configured(self) -> None:
         """Abort with detailed message if this unique_id is already configured."""
         for entry in self._async_current_entries():
@@ -584,6 +781,81 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                     reason,
                     description_placeholders={"transport": transport_label},
                 )
+
+    def _abort_if_esp_entry_configured(self, just_paired: bool = False) -> None:
+        """Abort for a brush that already has an entry.
+
+        ESP bridge entries are keyed by the brush's identity, so pairing it
+        again finds its entry even under a new bond address — also an entry
+        set up before bridge firmware 1.15.0, which only knows the identity
+        as pending. On the same slot the entry keeps working as it is. A
+        brush is not set up on a second slot: its entry stays where it is,
+        and a pairing just made on this slot is undone so the two slots don't
+        compete for the brush.
+        """
+        identity = self.unique_id
+        for entry in self._async_current_entries():
+            if (
+                entry.data.get(CONF_TRANSPORT_TYPE) != TRANSPORT_ESP_BRIDGE
+                or entry.disabled_by is not None
+                or identity
+                not in (entry.unique_id, entry.data.get(CONF_PENDING_IDENTITY))
+            ):
+                continue
+            old_esp = entry.data.get(CONF_ESP_DEVICE_NAME, "")
+            old_slot = entry.data.get(CONF_ESP_BRIDGE_ID, "")
+            if (old_esp.lower(), old_slot.lower()) == (
+                self._esp_device_name.lower(), (self._esp_bridge_id or "").lower()
+            ):
+                if self._bond_address:
+                    self.hass.config_entries.async_update_entry(
+                        entry,
+                        data={**entry.data, CONF_BOND_ADDRESS: self._bond_address},
+                    )
+                if entry.unique_id != identity:
+                    # Still keyed by its old bond address, which the bridge no
+                    # longer uses: the reload switches it to the identity.
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                raise AbortFlow(
+                    "esp_bridge_repaired",
+                    description_placeholders={"target": self._target_label()},
+                )
+            _LOGGER.warning(
+                "Toothbrush %s is already set up on %s (slot %s); not setting "
+                "it up on %s (slot %s)%s",
+                identity, old_esp, old_slot or "default",
+                self._esp_device_name, self._esp_bridge_id or "default",
+                " — undoing the pairing" if just_paired else "",
+            )
+            if just_paired:
+                self.hass.async_create_task(
+                    self._async_undo_pairing(
+                        self._esp_device_name, self._esp_bridge_id or ""
+                    ),
+                    "philips_sonicare_ble undo pairing",
+                )
+            raise AbortFlow(
+                "esp_bridge_elsewhere_undone" if just_paired
+                else "esp_bridge_elsewhere",
+                description_placeholders={
+                    "old_target": f"{old_esp} / {old_slot or 'default'}",
+                    "target": self._target_label(),
+                },
+            )
+        self._abort_if_already_configured()
+
+    def _target_label(self) -> str:
+        return f"{self._esp_device_name} / {self._esp_bridge_id or 'default'}"
+
+    async def _async_undo_pairing(self, esp: str, slot: str) -> None:
+        """Unpair a slot that was just paired with an already set-up brush."""
+        result = await async_unpair_bridge_slot(self.hass, esp, slot)
+        if result != UNPAIR_OK:
+            _LOGGER.warning(
+                "Could not undo the pairing on %s (slot %s): %s — reset the "
+                "slot from the integration's setup dialog",
+                esp, slot or "default", result,
+            )
 
     # ------------------------------------------------------------------
     # Capabilities fetch (direct BLE)
@@ -664,8 +936,113 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             if frac >= 1.0:
                 return
 
-    async def _async_fetch_capabilities(self, address: str) -> dict[str, Any]:
-        """Connect to the device and read capabilities via direct BLE."""
+    def _stale_advertisement(self, address: str) -> str | None:
+        """Why the last connectable advertisement is too old; None if fresh."""
+        last = async_last_service_info(self.hass, address, connectable=True)
+        # A BlueZ RSSI-invalidation event (RSSI -127) also bumps the history
+        # timestamp without a packet on the air — treat it as "not seen", or
+        # the sentinel keeps the entry fresh and a stale BLEDevice slips past
+        # the gate (seen after an adapter power-cycle, where the doomed
+        # connects were then misread as a stale bond). The timestamp is
+        # updated on every received advertisement (including deduplicated
+        # identical ones — dedup only suppresses callback dispatch, not the
+        # history write), so an awake brush is never misread as asleep.
+        if last is None:
+            return "never seen"
+        if last.rssi is not None and last.rssi <= -127:
+            return "stale RSSI -127"
+        age = time.monotonic() - last.time
+        if age > _STALE_ADV_MAX_SECONDS:
+            return f"{age:.0f}s ago"
+        return None
+
+    async def _async_ensure_awake(self, address: str, wait: bool = True) -> str:
+        """``awake`` once the brush advertises; waits for it to be switched on.
+
+        Asleep is its normal state: rather than failing at once, wait for
+        the next advertisement (the progress text asks to switch it on).
+        A connect to a silent brush only runs into its timeout. Returns
+        ``awake``, ``asleep``, or ``adapter`` when the fixed adapter stayed
+        silent while another scanner does receive the brush.
+        """
+        if self._ble_just_paired:
+            # Pair() just talked to it; while connected for pairing it sent
+            # no advertisements, so the age check would misread it as
+            # asleep and wait for nothing.
+            self._ble_just_paired = False
+            return "awake"
+        seen = self._stale_advertisement(address)
+        if seen is None:
+            return "awake"
+        if wait:
+            woke = await self._async_wait_for_wake(address, seen)
+            if woke == "awake":
+                return "awake"
+            if woke == "other":
+                _LOGGER.info(
+                    "%s: fixed Bluetooth adapter %s did not receive the "
+                    "toothbrush within %ss, other scanners do",
+                    address, self._bluetooth_adapter, SETUP_ADVERTISEMENT_WAIT,
+                )
+                return "adapter"
+        _LOGGER.info(
+            "%s: no recent connectable advertisement (%s%s) — device asleep",
+            address, seen,
+            f", none within {SETUP_ADVERTISEMENT_WAIT}s" if wait else "",
+        )
+        return "asleep"
+
+    async def _async_wait_for_wake(self, address: str, seen: str) -> str:
+        """Wait for the next advertisement on the chosen adapter (or any).
+
+        ``awake`` when it arrived; ``other`` when a fixed adapter stayed
+        silent but another scanner heard the brush *during the wait* (old
+        entries of other scanners prove nothing — the brush may just be
+        asleep); ``none`` otherwise, also when this core cannot watch
+        advertisements.
+        """
+        fixed = self._bluetooth_adapter != BLUETOOTH_ADAPTER_AUTO
+        try:
+            heard, stop_watching = watch_advertisements(
+                address, self._bluetooth_adapter if fixed else None
+            )
+        except LookupError:
+            return "none"
+        heard_any, stop_any = None, None
+        if fixed:
+            try:
+                heard_any, stop_any = watch_advertisements(address, None)
+            except LookupError:
+                pass
+        _LOGGER.info(
+            "%s: last advertisement %s — waiting up to %ss for the "
+            "toothbrush to be switched on",
+            address, seen, SETUP_ADVERTISEMENT_WAIT,
+        )
+        try:
+            await asyncio.wait_for(heard.wait(), SETUP_ADVERTISEMENT_WAIT)
+        except TimeoutError:
+            # An advertisement right at the timeout may have set both.
+            if heard.is_set():
+                return "awake"
+            if heard_any is not None and heard_any.is_set():
+                return "other"
+            return "none"
+        finally:
+            stop_watching()
+            if stop_any is not None:
+                stop_any()
+        _LOGGER.debug("%s: advertisement received — toothbrush awake", address)
+        return "awake"
+
+    async def _async_fetch_capabilities(
+        self, address: str, wait_for_wake: bool = True
+    ) -> dict[str, Any]:
+        """Connect to the device and read capabilities via direct BLE.
+
+        ``wait_for_wake``: wait for a sleeping brush to be switched on
+        (progress steps); False fails at once (plain form submits).
+        """
         self._probe_needed_encryption = False
         # Pre-fill services from advertisement data (available before connect)
         adv_services: list[str] = []
@@ -682,35 +1059,30 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # whose connect just drops mid-handshake — surfacing to the user as
         # five "device disconnected" retries and a confusing "Authentication
         # Canceled". The brush advertises every ~1-2 s while awake and stops
-        # when it sleeps, so a stale last-ADV means it is asleep: bail out early
-        # with an actionable signal instead. The history timestamp is updated on
-        # every received advertisement (including deduplicated identical ones —
-        # dedup only suppresses callback dispatch, not the history write), so an
-        # awake brush is never misread as asleep here.
-        last = async_last_service_info(self.hass, address, connectable=True)
-        # A BlueZ RSSI-invalidation event (RSSI -127) also bumps the history
-        # timestamp without a packet on the air — treat it as "not seen", or
-        # the sentinel keeps the entry fresh and a stale BLEDevice slips past
-        # the gate (seen after an adapter power-cycle, where the doomed
-        # connects were then misread as a stale bond).
-        stale_rssi = (
-            last is not None and last.rssi is not None and last.rssi <= -127
-        )
-        age = None if last is None else (time.monotonic() - last.time)
-        if last is None or stale_rssi or age > _STALE_ADV_MAX_SECONDS:
-            _LOGGER.info(
-                "%s: no recent connectable advertisement (%s) — device asleep",
-                address,
-                "never seen" if last is None
-                else "stale RSSI -127" if stale_rssi
-                else f"{age:.0f}s ago",
-            )
+        # when it sleeps, so a stale last-ADV means it is asleep: wait for it
+        # to be switched on (the progress text asks for it), then go ahead.
+        awake = await self._async_ensure_awake(address, wait=wait_for_wake)
+        if awake == "adapter":
+            raise AdapterNotReceivingException
+        if awake != "awake":
             raise DeviceAsleepException
 
         device = async_ble_device_from_address(self.hass, address)
         if not device:
             _LOGGER.warning("Device %s not found despite recent ADV", address)
             raise DeviceAsleepException
+
+        fixed = self._bluetooth_adapter
+        if fixed != BLUETOOTH_ADAPTER_AUTO and fixed not in {
+            p["source"] for p in describe_available_paths(self.hass, address)
+        }:
+            # Fail fast with a readable reason instead of letting the fixed
+            # client run establish_connection into its retries.
+            _LOGGER.info(
+                "%s: fixed Bluetooth adapter %s does not receive the toothbrush",
+                address, fixed,
+            )
+            raise AdapterNotReceivingException
 
         client: BleakClient | None = None
         try:
@@ -726,7 +1098,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             )
             try:
                 client = await bleak_establish(
-                    BleakClient, device, "philips_sonicare_ble",
+                    fixed_scanner_client_class(self._bluetooth_adapter),
+                    device, "philips_sonicare_ble",
                     use_services_cache=True, timeout=30.0,
                 )
             finally:
@@ -742,6 +1115,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             # dialog (host instructions vs. proxy guidance) and decide
             # whether the D-Bus auto-pair machinery applies at all.
             self._probe_via_proxy = not is_local_bluez_connection(client)
+            self._probe_adapter = local_adapter_source(client)
             # Scanner names carry the adapter MAC in parentheses — strip it
             # for the dialog (same as _short_scanner in the preview).
             self._probe_proxy_name = (
@@ -770,13 +1144,48 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             # on Condor detection.
             just_paired_in_place = False
 
-            if SVC_CONDOR.lower() in gatt_services:
+            if SVC_CONDOR.lower() in gatt_services and self._probe_via_proxy:
+                # Bluetooth proxy: the bond lives on the proxy, not in the
+                # host's BlueZ — neither its bond state nor its pairing
+                # agent applies, and HA may run without D-Bus at all (#52).
+                # pair() on the proxy client bonds there, or only starts
+                # encryption when the proxy already holds a bond.
+                from .dbus_pairing import PAIR_TIMEOUT
+                _LOGGER.info(
+                    "%s: Condor service via Bluetooth proxy — pairing "
+                    "through the proxy",
+                    address,
+                )
+                try:
+                    paired = await asyncio.wait_for(
+                        client.pair(), timeout=PAIR_TIMEOUT
+                    )
+                    if paired is False:
+                        # Older bleak_esphome reported failure by value.
+                        raise RuntimeError("proxy reported pairing failed")
+                    await asyncio.sleep(0.5)
+                    just_paired_in_place = True
+                    # The link is encrypted now; the capabilities page
+                    # derives its BLE-security label from this flag.
+                    self._probe_needed_encryption = True
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "%s: pairing through the proxy failed: %s",
+                        address,
+                        err,
+                    )
+                    raise NotPairedException(
+                        "Condor brush requires bonding"
+                    ) from err
+            elif SVC_CONDOR.lower() in gatt_services:
                 from .dbus_pairing import (
                     PairingError,
                     async_is_device_paired,
                     async_pair_via_existing_client,
                 )
-                if not await async_is_device_paired(address):
+                if not await async_is_device_paired(
+                    address, self._probe_adapter
+                ):
                     _LOGGER.info(
                         "%s: Condor service present without a bond — "
                         "pairing on the existing probe connection",
@@ -797,6 +1206,17 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                         raise NotPairedException(
                             "Condor brush requires bonding"
                         ) from err
+
+            # Pairing hands BlueZ the brush's identity key; from then on it
+            # files the device under the identity, and bleak's client
+            # follows (Device1.Address). The rotating address it was found
+            # under is unreachable afterwards — the entry must use this.
+            identity = _valid_identity(getattr(client, "address", None))
+            if identity and identity != address.upper():
+                _LOGGER.info(
+                    "%s: toothbrush identity is %s", address, identity
+                )
+                result["identity"] = identity
 
             # Battery is on the standard 0x180F service. Condor brushes
             # don't expose it (battery comes via Condor port-property at
@@ -865,6 +1285,15 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
                 raise NotPairedException
 
+            # Last, over the link this probe already holds: enumerate the
+            # Condor ports and, where the handle has it, read its type number
+            # in-band. After the pairing gate above, so a handle that still
+            # needs bonding takes that path rather than failing here first.
+            if SVC_CONDOR.lower() in {s.lower() for s in result["services"]}:
+                await self._async_apply_condor_enumeration(
+                    result, BleakTransport.borrowing(self.hass, address, client)
+                )
+
         except NotPairedException:
             raise
         except (BleakError, TimeoutError) as err:
@@ -876,11 +1305,12 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         except Exception as err:
             _LOGGER.warning("Could not connect during capabilities fetch: %s", err)
         finally:
-            if client and client.is_connected:
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+            # Not gated on is_connected: a client the brush already
+            # disconnected still needs disconnect() called to close
+            # bleak's own D-Bus connection — #45. Reuses the shared
+            # helper instead of a duplicated inline try/except.
+            if client:
+                await _cleanup_disconnected_client(client)
 
         return result
 
@@ -897,7 +1327,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
 
         try:
             _LOGGER.info("Auto-pairing %s via D-Bus ...", address)
-            await async_pair_and_trust(address)
+            await async_pair_and_trust(
+                address, self._pair_target_adapter(address)
+            )
             await asyncio.sleep(2)  # let BlueZ key distribution settle
             return True
         except PairingError as err:
@@ -906,6 +1338,38 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             # why pairing failed instead of a generic instruction wall.
             self._pair_error = str(err)
             return False
+
+    def _fixed_adapter_is_local(self, address: str) -> bool:
+        fixed = self._bluetooth_adapter.upper()
+        return any(
+            s["is_local"] and str(s["source"]).upper() == fixed
+            for s in describe_connectable_scanners(self.hass, address)
+        )
+
+    def _pair_target_adapter(self, address: str) -> str | None:
+        """Local adapter whose bond a pairing step should check and create.
+
+        A fixed adapter is the only one the entry will ever connect
+        through. On Automatic, the adapter that carried the probe; when
+        the probe never connected, the strongest local adapter hearing
+        the brush. None when no local adapter is known — then BlueZ picks.
+        """
+        if self._bluetooth_adapter != BLUETOOTH_ADAPTER_AUTO:
+            # A fixed proxy is no BlueZ adapter: nothing to pair there.
+            return (
+                self._bluetooth_adapter
+                if self._fixed_adapter_is_local(address) else None
+            )
+        if self._probe_adapter:
+            return self._probe_adapter
+        local = next(
+            (
+                p for p in describe_available_paths(self.hass, address)
+                if p.get("is_local") and p.get("source")
+            ),
+            None,
+        )
+        return str(local["source"]) if local else None
 
     async def _fetch_with_pair_retry(self, address: str) -> dict[str, Any]:
         """Fetch capabilities, auto-pairing on auth errors.
@@ -933,7 +1397,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                     "bonded" if self._probe_needed_encryption else "open_gatt"
                 )
             else:
-                paired = await async_is_device_paired(address)
+                paired = await async_is_device_paired(
+                    address, self._probe_adapter
+                )
                 result["pairing"] = "bonded" if paired else "open_gatt"
             return result
         except NotPairedException as err:
@@ -946,7 +1412,10 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # entry. Skip it and surface the failure; the pairing step then
         # shows proxy-specific guidance, and its Retry re-triggers the
         # ESP-side SMP via a fresh probe read.
-        if self._probe_via_proxy:
+        if self._probe_via_proxy or (
+            self._bluetooth_adapter != BLUETOOTH_ADAPTER_AUTO
+            and not self._fixed_adapter_is_local(address)
+        ):
             raise NotPairedException
 
         # If a bond already exists, the destructive RemoveDevice in
@@ -960,7 +1429,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # already worthless, so remove+re-pair is the only recovery
         # (issue #25: otherwise the user is stuck until a manual
         # ``bluetoothctl remove``).
-        if await async_is_device_paired(address):
+        if await async_is_device_paired(
+            address, self._pair_target_adapter(address)
+        ):
             if not auth_error:
                 _LOGGER.warning(
                     "%s: capability read failed but a bond exists — "
@@ -976,6 +1447,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
 
         # No bond, or a stale one — auto-pair (RemoveDevice + fresh pair)
         if await self._try_auto_pair(address):
+            self._ble_just_paired = True
             try:
                 result = await self._async_fetch_capabilities(address)
                 result["pairing"] = "bonded"
@@ -987,6 +1459,116 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
     # ------------------------------------------------------------------
     # Capabilities fetch (ESP bridge)
     # ------------------------------------------------------------------
+    async def _async_read_condor_ports(
+        self, transport: Any
+    ) -> tuple[dict[str, list[str]] | None, str | None]:
+        """Enumerate a Condor handle's products and ports over an open link.
+
+        Returns ``(ports, details)``; ``ports`` is ``None`` when the session
+        could not be established. ``details`` holds what the identity and
+        battery ports answered, in coordinator-data keys.
+
+        Two things come out of this that nothing else in the flow can supply.
+        The port list says what the handle actually serves rather than what
+        its service tree implies. And on a handle without a Device Information
+        service the ports are the *only* source for its type number, serial,
+        firmware and battery — which is why an HX6600 shows a dialog full of
+        dashes without this.
+
+        Never fatal. The port list improves the setup, it is not a
+        prerequisite for it: without it the coordinator learns the ports on
+        the first session anyway, and a handle that drops the link here is
+        exactly the handle that most needs setting up to still succeed.
+        """
+        from .condor_adapter import IDENTITY_PORT, map_port_props
+        from .condor_protocol import CondorProtocol
+        from .const import CONDOR_DEVICE_PRODUCT, CONDOR_FRAMEWORK_PRODUCT
+
+        protocol = CondorProtocol(transport)
+        try:
+            await protocol.connect()
+            ports: dict[str, list[str]] = {}
+            for product in await protocol.discover_products():
+                ports[product] = await protocol.discover_ports(product)
+
+            details: dict[str, Any] = {}
+            identity: dict[str, Any] = {}
+            for product, port in (
+                (CONDOR_DEVICE_PRODUCT, IDENTITY_PORT),
+                (CONDOR_DEVICE_PRODUCT, "Battery"),
+                (CONDOR_FRAMEWORK_PRODUCT, "firmware"),
+            ):
+                if port not in ports.get(product, ()):
+                    continue
+                try:
+                    props = await protocol.get_props(product, port)
+                except (TransportError, TimeoutError) as err:
+                    # One unread port must not cost the enumeration. The port
+                    # list is the part that decides entities; these only fill
+                    # in the dialog.
+                    _LOGGER.debug("Condor %s/%s unreadable: %s", product, port, err)
+                    continue
+                mapped = map_port_props(port, props)
+                # Same precedence as refresh_all: the identity port and the
+                # firmware port both answer with a model name, and the loop
+                # order must not be what decides between them.
+                if port == IDENTITY_PORT:
+                    identity = mapped
+                else:
+                    details.update(mapped)
+            details.update(identity)
+
+            _LOGGER.info(
+                "Condor enumeration: %s",
+                ", ".join(f"{p}: {len(v)} port(s)" for p, v in ports.items()),
+            )
+            return ports, details
+        except (TransportError, TimeoutError) as err:
+            _LOGGER.info("Condor enumeration failed during setup: %s", err)
+            return None, {}
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Condor enumeration raised during setup: %s", err)
+            return None, {}
+        finally:
+            try:
+                await protocol.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _async_apply_condor_enumeration(
+        self, result: dict[str, Any], transport: Any
+    ) -> None:
+        """Fold a Condor enumeration into a probe result, in place.
+
+        Shared by both probe paths so the bridge and direct-BLE setups agree
+        on what a Condor handle contributes.
+
+        The type number wins outright: where a handle has both sources they
+        agree, and the port is the better one on a handle whose ``firmware``
+        port answers with a marketing name. Serial, firmware and battery only
+        ever fill a gap — Device Information stays authoritative where it
+        answered, and a Condor handle has no standard battery service at all,
+        so that field was previously always a dash.
+        """
+        from .coordinator import _has_reported_value
+
+        ports, details = await self._async_read_condor_ports(transport)
+        result["condor_ports"] = ports
+        result["condor_read_failed"] = ports is None
+
+        if model := details.get("model_number"):
+            result["model"] = model
+        if result.get("battery") is None and details.get("battery") is not None:
+            result["battery"] = details["battery"]
+        if not result.get("firmware") and details.get("firmware"):
+            result["firmware"] = details["firmware"]
+        serial = details.get("serial_number")
+        if not result.get("serial") and _has_reported_value(serial):
+            # A handle with no serial programmed answers with ASCII zeros.
+            # Written through, that leaves a row reading 0000000000, which
+            # looks like data rather than the absence of it.
+            result["serial"] = serial
+
     async def _async_fetch_capabilities_esp(
         self,
         address: str,
@@ -1100,7 +1682,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             self._bump_progress(0.95)
 
             connection_path = self._esp_target_label(esp_device_name, esp_bridge_id)
-            return {
+            result = {
                 "services": found_services,
                 "sonicare_mac": transport.detected_mac,
                 "model": model_number,
@@ -1109,6 +1691,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 "battery": battery,
                 "connection_path": connection_path,
             }
+            if SVC_CONDOR.lower() in found_services:
+                await self._async_apply_condor_enumeration(result, transport)
+            return result
 
         except TransportError:
             raise
@@ -1138,20 +1723,45 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             return "not on this model"
         return ""
 
+    @staticmethod
+    def _two_column_table(found: list[str], missing: list[str]) -> str:
+        """Lay pre-labelled items out as a 2-column HTML table.
+
+        Balanced rather than grouped: available first, absent after, split
+        down the middle so the two columns are the same height. Grouping them
+        by column looked tidier but made the row count the size of the larger
+        group — a handle with nine ports and one gap produced a nine-row table
+        and a dialog that had to be scrolled. Each cell carries its own mark,
+        so nothing is lost by mixing them.
+        """
+        items = found + missing
+        mid = (len(items) + 1) // 2
+        left_items, right_items = items[:mid], items[mid:]
+
+        rows: list[str] = []
+        for index in range(max(len(left_items), len(right_items))):
+            left = left_items[index] if index < len(left_items) else ""
+            right = right_items[index] if index < len(right_items) else ""
+            rows.append(f"<tr><td>{left}</td><td>{right}</td></tr>")
+        return f"<table><tbody>{''.join(rows)}</tbody></table>"
+
     @classmethod
     def _get_service_status_text(
         cls, fetched_uuids: list[str], model: str = ""
-    ) -> tuple[str, bool]:
-        """Return ``(table, needs_condor_note)`` for the services block.
+    ) -> tuple[str, bool, bool]:
+        """Return ``(table, needs_condor_note, has_missing)`` for the services block.
 
         The table is a 2-column HTML table — left column: ✅ available
         services, right column: ❌ services not present on this model.
+        A Condor handle never has the Classic feature services, so they
+        are left out rather than listed as missing.
         Its row count depends on the model, so unlike the device-info
         table it cannot become static translated text; the service names
         it lists are protocol identifiers and stay as they are.
 
         ``needs_condor_note`` asks for the text block explaining why the
-        Classic feature services are absent on a Condor handle.
+        Classic feature services are absent on a Condor handle;
+        ``has_missing`` asks for the ❌ legend.
         """
         fetched_lower = {s.lower() for s in fetched_uuids} - _STANDARD_BLE_SERVICES
         family = cls._detect_family(fetched_lower, model)
@@ -1172,6 +1782,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 reason = cls._missing_reason(uuid, family)
                 if reason:
                     used_reasons.add(reason)
+                if reason == "via Condor protocol":
+                    continue
                 missing.append(name)
 
         known_all = _EXPECTED_SERVICES | {SVC_BYTESTREAM.lower()}
@@ -1184,37 +1796,17 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         if not found and not missing:
             # A dash, not a sentence — this value is built here and could
             # not follow the user's frontend language.
-            return "—", False
+            return "—", False, False
 
-        # Layout: ✅ left column, ❌ right column when both groups are non-empty.
-        # When only one group is present (e.g. premium model with all services
-        # supported), split it evenly across both columns instead of leaving a
-        # blank column.
-        if found and missing:
-            left_items = [f"✅ {n}" for n in found]
-            right_items = [f"❌ {n}" for n in missing]
-        elif found:
-            mid = (len(found) + 1) // 2
-            left_items = [f"✅ {n}" for n in found[:mid]]
-            right_items = [f"✅ {n}" for n in found[mid:]]
-        else:
-            mid = (len(missing) + 1) // 2
-            left_items = [f"❌ {n}" for n in missing[:mid]]
-            right_items = [f"❌ {n}" for n in missing[mid:]]
-
-        rows: list[str] = []
-        for i in range(max(len(left_items), len(right_items))):
-            left = left_items[i] if i < len(left_items) else ""
-            right = right_items[i] if i < len(right_items) else ""
-            rows.append(f"<tr><td>{left}</td><td>{right}</td></tr>")
-
-        table = f"<table><tbody>{''.join(rows)}</tbody></table>"
+        table = cls._two_column_table(
+            [f"✅ {n}" for n in found], [f"❌ {n}" for n in missing]
+        )
 
         # The "❌ = not on this model" note is a static legend in the
         # step's translated text. The Condor note is model-specific, so
         # it rides in as a translated block — neither may be a sentence
         # built here, which would not follow the frontend language.
-        return table, "via Condor protocol" in used_reasons
+        return table, "via Condor protocol" in used_reasons, bool(missing)
 
     @staticmethod
     def _get_device_info_values(
@@ -1523,7 +2115,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         _LOGGER.debug("Flow started: zeroconf discovery of %s", host or "?")
         device_name = esphome_service_id(host.rstrip(".").removesuffix(".local"))
         if not device_name:
-            return self.async_abort(reason="not_supported")
+            return self.async_abort(reason="mqtt_gateway_unsupported")
 
         # Wait for ESPHome to register services (may not be ready yet)
         for _ in range(10):
@@ -1532,7 +2124,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 break
             await asyncio.sleep(3)
         else:
-            return self.async_abort(reason="not_supported")
+            return self.async_abort(reason="mqtt_gateway_unsupported")
 
         # Found bridges — check if ALL are already configured
         self._esp_device_name = device_name
@@ -1583,13 +2175,12 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                     "esphome", svc_name, {}, blocking=True
                 )
                 info = await asyncio.wait_for(info_future, timeout=3.0)
-                # Prefer identity_address (persisted in NVS, used as
-                # ConfigEntry.unique_id) over mac (= live remote_bda which
-                # is 00:00:… while the brush is disconnected).
-                identity = info.get("identity_address", "").upper()
-                mac = info.get("mac", "").upper()
-                known = {m for m in (identity, mac)
-                         if m and m != "00:00:00:00:00:00"}
+                # Entries are keyed by the brush's identity or, set up
+                # before bridge firmware 1.15.0, by its bond address.
+                known = {
+                    m for m in (bridge_identity(info), bridge_bond_address(info))
+                    if m
+                }
                 if not known or not known.intersection(configured_macs):
                     unconfigured = True
                     break
@@ -1637,8 +2228,13 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 "name": f"Philips Sonicare (Condor, seen {seen})"
             }
         else:
+            # Snapshot at discovery time — the title is not refreshed.
+            via = _via_label(
+                describe_available_paths(self.hass, discovery_info.address)
+            )
+            label = _brush_label(self.hass, discovery_info)
             self.context["title_placeholders"] = {
-                "name": f"Bluetooth ({discovery_info.address})"
+                "name": f"{label} · {via}" if via else label
             }
         return await self.async_step_bluetooth_confirm()
 
@@ -1699,6 +2295,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self._esp_bridge_health_check()
 
         if user_input is not None:
+            self._bluetooth_adapter = _adapter_from_input(
+                user_input, self._bluetooth_adapter
+            )
             return self._start_ble_probe("bluetooth_confirm", self._address)
 
         # One-shot outcome from ble_probe_finish. errors["base"] does not
@@ -1734,8 +2333,10 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             # its own that no longer reach the frontend once it is a value.
             warn = _alert("warning", caveat.format(**warning_values))
 
+        adapter_field = self._bluetooth_adapter_field(self._address or "")
         return self.async_show_form(
             step_id="bluetooth_confirm",
+            data_schema=vol.Schema(adapter_field) if adapter_field else None,
             description_placeholders={
                 "name": self._name,
                 "address": self._address,
@@ -1800,7 +2401,22 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             "proxy_rssi": _rssi(best),
         }
         if local is None:
-            return via, "proxy", values
+            # The local adapter does not hear the brush right now, but it
+            # may still be in the adapter field below — then point there
+            # instead of the generic "use a local adapter" advice.
+            listed = next(
+                (
+                    s for s in describe_connectable_scanners(
+                        self.hass, self._address or ""
+                    )
+                    if s["is_local"]
+                ),
+                None,
+            )
+            if listed is None:
+                return via, "proxy", values
+            values["local_name"] = f"<b>{self._short_scanner(listed)}</b>"
+            return via, "proxy_choose", values
         values["local_name"] = f"<b>{self._short_scanner(local)}</b>"
         values["local_rssi"] = _rssi(local)
         return via, "proxy_local", values
@@ -1836,7 +2452,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         """Kick off the capabilities probe as a background progress task."""
         self._ble_probe_origin = step_id
         self._ble_probe_task = self.hass.async_create_task(
-            self._async_ble_probe(address or "")
+            _at_least(lambda: self._async_ble_probe(address or ""))
         )
         return self.async_show_progress(
             step_id=step_id,
@@ -1854,6 +2470,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         except DeviceAsleepException:
             return {"ok": False, "error": "asleep"}
+        except AdapterNotReceivingException:
+            return {"ok": False, "error": "adapter"}
         except NotPairedException:
             return {"ok": False, "error": "not_paired"}
         except Exception:  # noqa: BLE001
@@ -1892,9 +2510,12 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             elif has_device_info and self._has_sonicare_services(data):
                 self._fetched_data = data
                 self._transport_type = TRANSPORT_BLEAK
+                await self._adopt_identity(data.get("identity"))
                 _LOGGER.info(
-                    "Read capabilities over direct BLE from %s: model %s, "
+                    "Read capabilities over %s from %s: model %s, "
                     "firmware %s, %s Sonicare service(s)",
+                    "a Bluetooth proxy" if self._probe_via_proxy
+                    else "direct BLE",
                     self._address, data.get("model") or "unknown",
                     data.get("firmware") or "unknown",
                     len(data.get("services", [])),
@@ -1916,6 +2537,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         if manual:
             if error == "asleep":
                 return self.async_abort(reason="device_asleep")
+            if error == "adapter":
+                error = "adapter_not_receiving"
             if error == "unknown":
                 error = "cannot_connect"
             self._manual_error = error
@@ -1926,12 +2549,100 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # it when the brush wakes.
         # A step-variant key, not a sentence: bluetooth_confirm turns it
         # into the matching step so the wording is translatable.
-        self._confirm_status = "asleep" if error == "asleep" else "failed"
+        self._confirm_status = (
+            error if error in ("asleep", "adapter") else "failed"
+        )
         return await self.async_step_bluetooth_confirm()
 
     # ------------------------------------------------------------------
     # Manual flow — menu: choose connection type
     # ------------------------------------------------------------------
+    async def async_step_mqtt(
+        self, discovery_info: MqttServiceInfo
+    ) -> FlowResult:
+        """A gateway announced a brush on ``sonicare_gateway/<id>/info``."""
+        import json as _json
+
+        from .condor_mqtt_link import PROTOCOL_VERSION, base_topic
+
+        payload = discovery_info.payload
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", errors="replace")
+        try:
+            info = _json.loads(payload) if payload else None
+        except ValueError:
+            info = None
+        if not isinstance(info, dict):
+            return self.async_abort(reason="mqtt_gateway_unsupported")
+        if info.get("protocol") != PROTOCOL_VERSION:
+            _LOGGER.info(
+                "MQTT gateway on %s speaks protocol %r, expected %d",
+                discovery_info.topic, info.get("protocol"), PROTOCOL_VERSION,
+            )
+            return self.async_abort(reason="mqtt_gateway_unsupported")
+        address = str(info.get("address") or "").upper()
+        if (
+            not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", address)
+            or f"{base_topic(address)}/info" != discovery_info.topic
+        ):
+            _LOGGER.info(
+                "MQTT gateway info on %s has no matching address: %r",
+                discovery_info.topic, info.get("address"),
+            )
+            return self.async_abort(reason="mqtt_gateway_unsupported")
+
+        # A Bluetooth discovery of the same brush may already be open; the
+        # gateway is offered anyway, whichever is confirmed first wins.
+        await self.async_set_unique_id(address, raise_on_progress=False)
+        self._abort_if_already_configured()
+        # The gateway publishes its info again once it has read model and
+        # firmware: the newer announcement replaces an older open one.
+        for flow in self._async_in_progress(include_uninitialized=True):
+            if (
+                flow["flow_id"] != self.flow_id
+                and flow["context"].get("source") == "mqtt"
+                and flow["context"].get("unique_id") == address
+            ):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
+        self._address = address
+        self._mqtt_info = info
+        model = str(info.get("model") or "")
+        self._name = f"Sonicare {model}".strip() if model else "Philips Sonicare"
+        self.context["title_placeholders"] = {"name": f"{self._name} · MQTT gateway"}
+        return await self.async_step_mqtt_confirm()
+
+    async def async_step_mqtt_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        info = self._mqtt_info
+        model = str(info.get("model") or "")
+        default_name = f"{self._name} ({self._address[-5:].replace(':', '')})"
+        if user_input is not None:
+            device_name = (user_input.get(CONF_DEVICE_NAME) or "").strip() or default_name
+            return self.async_create_entry(
+                title=f"Philips Sonicare ({device_name})",
+                data={
+                    CONF_ADDRESS: self._address,
+                    CONF_TRANSPORT_TYPE: TRANSPORT_MQTT_GATEWAY,
+                    CONF_SERVICES: [SVC_CONDOR, SVC_DEVICE_INFO],
+                    "model": model,
+                    CONF_DEVICE_NAME: device_name,
+                },
+            )
+        return self.async_show_form(
+            step_id="mqtt_confirm",
+            data_schema=vol.Schema({
+                vol.Required(CONF_DEVICE_NAME, default=default_name): str,
+            }),
+            description_placeholders={
+                "name": self._name,
+                "address": self._address,
+                "model": model or "—",
+                "firmware": str(info.get("firmware") or "—"),
+                "gateway": str(info.get("gateway") or "—"),
+            },
+        )
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -1963,8 +2674,12 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             raw = user_input[CONF_ADDRESS]
             if raw == _MANUAL_ADDRESS:
                 # User picked the "enter manually" sentinel — re-render the
-                # step as a free-text field, keep prior errors empty.
+                # step as a free-text field, keep prior errors empty, and
+                # keep the adapter chosen alongside.
                 self._manual_address_entry = True
+                self._bluetooth_adapter = _adapter_from_input(
+                    user_input, self._bluetooth_adapter
+                )
             else:
                 address = raw.upper()
                 await self.async_set_unique_id(address)
@@ -1972,6 +2687,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
 
                 self._address = address
                 self._name = address
+                self._bluetooth_adapter = _adapter_from_input(
+                    user_input, self._bluetooth_adapter
+                )
                 return self._start_ble_probe("user_bleak", address)
 
         # Free-text entry path: nothing to discover, or user asked for it.
@@ -1983,6 +2701,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_ADDRESS,
                         default=self._address,
                     ) if self._address else vol.Required(CONF_ADDRESS): str,
+                    **self._bluetooth_adapter_field(),
                 }),
                 errors=errors,
             )
@@ -1997,25 +2716,23 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             name = info.name or ""
             if "sonicare" not in name.lower() and "philips ohc" not in name.lower():
                 continue
+            # -127 is BlueZ's "no longer received" marker, not a reading —
+            # a brush that is out of range or asleep cannot be set up.
+            if info.rssi is not None and info.rssi <= -127:
+                continue
             age_s = max(0, int(now_mono - info.time)) if info.time else None
             rssi = info.rssi
-            label_parts = [f"{name} ({info.address})"]
+            label_parts = [_brush_label(self.hass, info)]
             if age_s is not None:
                 label_parts.append(f"{age_s}s ago")
             if rssi is not None:
                 label_parts.append(f"{rssi} dBm")
             # Name the scanner that will likely carry the connect — the
             # step is titled "Direct Bluetooth", but habluetooth routes
-            # by signal strength and may pick a bluetooth_proxy. Local
-            # scanner names carry the adapter MAC in parentheses; strip
-            # it to keep the label compact ("hci0" / "atom-lite (proxy)").
-            paths = describe_available_paths(self.hass, info.address)
-            if paths:
-                best = paths[0]
-                via = str(best["name"]).split(" (")[0]
-                label_parts.append(
-                    f"via {via}" + ("" if best["is_local"] else " (proxy)")
-                )
+            # by signal strength and may pick a bluetooth_proxy.
+            via = _via_label(describe_available_paths(self.hass, info.address))
+            if via:
+                label_parts.append(via)
             label = label_parts[0] + (" — " + ", ".join(label_parts[1:]) if len(label_parts) > 1 else "")
             scored.append((
                 age_s if age_s is not None else 9999,
@@ -2034,7 +2751,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 data_schema=vol.Schema({
                     vol.Required(CONF_ADDRESS): SelectSelector(
                         SelectSelectorConfig(options=options)
-                    )
+                    ),
+                    **self._bluetooth_adapter_field(),
                 }),
                 errors=errors,
             )
@@ -2047,6 +2765,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_ADDRESS,
                     default=self._address,
                 ) if self._address else vol.Required(CONF_ADDRESS): str,
+                **self._bluetooth_adapter_field(),
             }),
             errors=errors,
         )
@@ -2196,9 +2915,12 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 has_available = True
                 continue
 
-            mac = info.get("mac", "")
-            has_mac = bool(mac) and mac != "00:00:00:00:00:00"
-            is_configured = has_mac and mac.upper() in configured_macs
+            # Keyed by identity, or by bond address for entries from
+            # before bridge firmware 1.15.0.
+            is_configured = bool(
+                {bridge_identity(info), bridge_bond_address(info)} - {""}
+                & configured_macs
+            )
             label = self._format_bridge_label(did, info)
 
             if is_configured:
@@ -2330,7 +3052,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 "mode": info.get("mode", "external"),
                 "pair_capable": info.get("pair_capable", "false"),
                 "pair_mode_active": info.get("pair_mode_active", "false"),
-                "identity_address": info.get("identity_address", ""),
+                BRIDGE_FIELD_IDENTITY_ADDRESS: info.get(BRIDGE_FIELD_IDENTITY_ADDRESS, ""),
+                BRIDGE_FIELD_PEER_IDENTITY: info.get(BRIDGE_FIELD_PEER_IDENTITY, ""),
                 "friendly_name": info.get("friendly_name", ""),
                 "area": info.get("area", ""),
             }
@@ -2363,7 +3086,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 "mode": raw.get("mode", "external"),
                 "pair_capable": raw.get("pair_capable", "false"),
                 "pair_mode_active": raw.get("pair_mode_active", "false"),
-                "identity_address": raw.get("identity_address", ""),
+                BRIDGE_FIELD_IDENTITY_ADDRESS: raw.get(BRIDGE_FIELD_IDENTITY_ADDRESS, ""),
+                # Bridge firmware >= 1.15.0; older bridges omit it.
+                BRIDGE_FIELD_PEER_IDENTITY: raw.get(BRIDGE_FIELD_PEER_IDENTITY, ""),
                 # YAML-supplied per-slot defaults (empty on older bridges →
                 # HA falls back to the MAC-suffix default name and no area).
                 "friendly_name": raw.get("friendly_name", ""),
@@ -2436,7 +3161,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
 
         # "Read capabilities" clicked → run the read as a background task.
         if user_input is not None:
-            self._esp_caps_task = self.hass.async_create_task(self._async_esp_read())
+            self._esp_caps_task = self.hass.async_create_task(
+                _at_least(self._async_esp_read)
+            )
             return self.async_show_progress(
                 step_id="esp_bridge_status",
                 progress_action="esp_reading",
@@ -2471,12 +3198,20 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # the other won the race would resurface a stale notice on the
         # next render of this step.
         just_paired, self._just_paired = self._just_paired, False
+        rpa_unsupported = self._paired_rpa_unsupported
+        self._paired_rpa_unsupported = False
         read_error, self._esp_read_error = self._esp_read_error, ""
 
         text = await _async_text_blocks(self.hass)
         notice = ""
         alert_type = "success"
-        if just_paired:
+        if just_paired and rpa_unsupported:
+            alert_type = "warning"
+            notice = text.get("error.esp_status_paired_rpa_unsupported", "").replace(
+                "{url}", ROTATING_ADDRESS_ISSUE_URL
+            )
+            action = text.get("error.esp_action_switch_on", "")
+        elif just_paired:
             notice = text.get("error.esp_status_paired", "")
             action = text.get("error.esp_action_switch_on", "")
         elif read_error:
@@ -2502,6 +3237,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 "alert": _alert(alert_type, notice),
                 "action": action,
                 **status_values,
+                "identity_row": _identity_row(
+                    text, info.get(BRIDGE_FIELD_PEER_IDENTITY, ""), _mac
+                ),
             },
         )
 
@@ -2541,24 +3279,22 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
 
         capabilities = result["caps"]
 
-        # Prefer the NVS-persisted identity over the live remote_bda. Equal
-        # for static-address brushes, but only identity stays valid when the
-        # brush is idle and only identity is RPA-stable on Condor.
-        def _valid_addr(raw: str) -> str:
-            cleaned = (raw or "").upper()
-            return cleaned if cleaned and cleaned != "00:00:00:00:00:00" else ""
-
-        identity = _valid_addr(
-            (self._bridge_info or {}).get("identity_address", "")
-        )
-        sonicare_mac = capabilities.get("sonicare_mac", "")
-        canonical_addr = identity or _valid_addr(sonicare_mac)
+        # The entry is keyed by the brush's identity, which stays the same
+        # across new pairings (bridge firmware 1.15.0; older bridges report
+        # the bond address). The probe's sonicare_mac only backs it up for
+        # bridges that report neither.
+        info = self._bridge_info or {}
+        sonicare_mac = (capabilities.get("sonicare_mac") or "").upper()
+        if sonicare_mac == "00:00:00:00:00:00":
+            sonicare_mac = ""
+        canonical_addr = bridge_identity(info) or sonicare_mac
+        self._bond_address = bridge_bond_address(info) or sonicare_mac
 
         if canonical_addr:
             await self.async_set_unique_id(canonical_addr, raise_on_progress=False)
         else:
             await self.async_set_unique_id(f"esp_{self._esp_device_name}")
-        self._abort_if_already_configured()
+        self._abort_if_esp_entry_configured()
 
         # Add pairing status from bridge info
         paired_str = (self._bridge_info or {}).get("paired", "")
@@ -2935,7 +3671,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # keeps the generic wording.
         if error_key == "pair_timeout" and result.get("scanner_passive") == "true":
             error_key = "pair_timeout_passive_scanner"
-        identity = result.get("identity_address", "").upper()
+        identity = bridge_identity(result)
         if not error_key and not identity:
             _LOGGER.error("pair_complete received without identity_address")
             error_key = "unknown"
@@ -2963,9 +3699,21 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         # existing ESP-bridge path.
         self._bridge_info = None
         self._just_paired = True
+        # Bridge firmware >= 1.14.2; older bridges omit both fields.
+        self._paired_rpa_unsupported = (
+            result.get("rpa") == "true" and result.get("addr_res") == "ctrl"
+        )
+        if self._paired_rpa_unsupported:
+            _LOGGER.warning(
+                "Toothbrush %s bonded under a rotating address on %s, which "
+                "resolves addresses in the controller; it will not reconnect "
+                "until the bridge is built with -DCONFIG_BT_BLE_RPA_SUPPORTED=0",
+                identity, self._esp_device_name,
+            )
         self._address = identity
+        self._bond_address = bridge_bond_address(result)
         await self.async_set_unique_id(identity, raise_on_progress=False)
-        self._abort_if_already_configured()
+        self._abort_if_esp_entry_configured(just_paired=True)
         return await self._esp_bridge_health_check()
 
     async def async_step_reset_bridge(
@@ -3061,7 +3809,7 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         placeholders = self._pair_target_placeholders()
         placeholders["identity_address"] = (
-            (self._bridge_info or {}).get("identity_address", "")
+            (self._bridge_info or {}).get(BRIDGE_FIELD_IDENTITY_ADDRESS, "")
         )
         placeholders["alert"] = _alert("error", notice)
         return placeholders
@@ -3095,6 +3843,65 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         base = f"Sonicare {model}" if model else "Sonicare"
         return f"{base} ({suffix})" if suffix else base
 
+    @classmethod
+    def _get_port_status_text(cls, ports: dict[str, list[str]]) -> str:
+        """Render the enumerated Condor ports as the capability table.
+
+        Only ports this integration reads something out of are listed. A
+        handle also enumerates its own plumbing — an echo port, a clock, the
+        advertisement parameters — and naming those in a setup dialog would
+        say nothing to the person reading it.
+
+        Port names are protocol identifiers and stay as they are, the same
+        way the service table leaves service names untranslated.
+        """
+        from .condor_adapter import IDENTITY_PORT, known_ports
+        from .const import CONDOR_GATING_PORTS
+
+        # The mapped ports, plus the ones that gate entities without having a
+        # property mapper. SensorData is the case: its telemetry arrives on
+        # the binary stream beside it, so nothing reads its JSON props — but
+        # whether the handle has it decides two sensors, which makes it worth
+        # a line in the dialog.
+        listed = known_ports() | set(CONDOR_GATING_PORTS)
+        enumerated = {port for names in ports.values() for port in names}
+        found = sorted(enumerated & listed)
+        # The identity port only adds model and serial where a handle has it
+        # (HX6600); the HX742X never does, and a cross for it would read as a
+        # missing feature.
+        missing = sorted(listed - enumerated - {IDENTITY_PORT})
+        return cls._two_column_table(
+            [f"✅ {n}" for n in found], [f"❌ {n}" for n in missing]
+        )
+
+    @staticmethod
+    def _caps_note(
+        text: dict[str, str],
+        condor_note: bool,
+        have_ports: bool,
+        read_failed: bool,
+    ) -> str:
+        """The sentence that follows the table legend.
+
+        Three cases: a Condor handle whose ports were read needs the legend
+        to say it is looking at ports; one whose enumeration failed needs to
+        be told that, because a service table on a Condor handle is the thin
+        answer and a silent fallback would hide a real fault; anything else
+        keeps the existing explanation of why the Classic services are gone.
+
+        Each note is a translated block — a sentence assembled here could not
+        follow the frontend language.
+        """
+        if have_ports:
+            key = "error.caps_condor_ports"
+        elif read_failed:
+            key = "error.caps_condor_unreadable"
+        elif condor_note:
+            key = "error.caps_condor_note"
+        else:
+            return ""
+        return text.get(key, "")
+
     async def async_step_show_capabilities(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -3111,6 +3918,17 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_DEVICE_NAME: device_name,
             }
 
+            # Learned here, the entry starts out with the right entities and
+            # never needs the coordinator's one-off reload. Left out when the
+            # enumeration did not run or failed, which puts the entry back on
+            # the service gate until the first session fills it in.
+            condor_ports = self._fetched_data.get("condor_ports")
+            if condor_ports:
+                entry_data[CONF_CONDOR_PORTS] = {
+                    product: sorted(names)
+                    for product, names in condor_ports.items()
+                }
+
             area = (self._fetched_data.get("area") or "").strip()
             if area:
                 entry_data[CONF_AREA] = area
@@ -3122,24 +3940,43 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                     entry_data[CONF_ESP_BRIDGE_ID] = self._esp_bridge_id
                 if self._address:
                     entry_data[CONF_ADDRESS] = self._address
+                    if self._bond_address and self._bond_address != self._address:
+                        entry_data[CONF_BOND_ADDRESS] = self._bond_address
             else:
                 entry_data[CONF_ADDRESS] = self._address
                 entry_data[CONF_TRANSPORT_TYPE] = TRANSPORT_BLEAK
+                if self._bond_address and self._bond_address != self._address:
+                    entry_data[CONF_BOND_ADDRESS] = self._bond_address
+
+            entry_options: dict[str, Any] = {}
+            if (
+                self._transport_type != TRANSPORT_ESP_BRIDGE
+                and self._bluetooth_adapter != BLUETOOTH_ADAPTER_AUTO
+            ):
+                entry_options[CONF_BLUETOOTH_ADAPTER] = self._bluetooth_adapter
 
             return self.async_create_entry(
                 title=f"Philips Sonicare ({device_name})",
                 data=entry_data,
+                options=entry_options,
             )
 
-        services_text, condor_note = self._get_service_status_text(
+        services_text, condor_note, has_missing = self._get_service_status_text(
             self._fetched_data.get("services", []),
             self._fetched_data.get("model") or "",
         )
+        # A Condor handle's service tree says only that it speaks the
+        # protocol; its ports say what it can actually do. Where they were
+        # read, they replace the service table — a column of crosses against
+        # Classic services this handle was never going to have reads as a list
+        # of shortcomings rather than a description.
+        condor_ports = self._fetched_data.get("condor_ports")
+        if condor_ports:
+            services_text = self._get_port_status_text(condor_ports)
+            has_missing = "❌" in services_text
 
         path = self._fetched_data.get("connection_path")
 
-        # Condor handles answer with a different service set, so the
-        # legend gets one extra sentence explaining the gaps.
         text = await _async_text_blocks(self.hass)
 
         return self.async_show_form(
@@ -3148,23 +3985,82 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_DEVICE_NAME, default=default_name): str,
             }),
             description_placeholders={
-                # The note continues the legend sentence, so it needs a
-                # separating space — which cannot live in the translation
-                # itself (hassfest rejects leading/trailing whitespace).
-                "condor_note": (
-                    f" {note}"
-                    if condor_note and (note := text.get("error.caps_condor_note", ""))
-                    else ""
+                "caps_heading": text.get(
+                    "error.caps_heading_ports" if condor_ports
+                    else "error.caps_heading_services",
+                    "",
                 ),
-                "name": str(self._name),
+                # Legend and note are translated blocks; the table itself
+                # carries no sentence. Without ❌ rows there is nothing for
+                # the legend to explain.
+                "services_note": " ".join(
+                    note
+                    for note in (
+                        text.get("error.caps_missing_legend", "")
+                        if has_missing else "",
+                        self._caps_note(
+                            text, condor_note, bool(condor_ports),
+                            bool(self._fetched_data.get("condor_read_failed")),
+                        ),
+                    )
+                    if note
+                ),
+                # The title already says "Philips Sonicare"; a brush that
+                # advertises just that name is told apart by its model.
+                "name": (
+                    str(self._fetched_data.get("model") or self._name)
+                    if str(self._name).strip().lower() == "philips sonicare"
+                    else str(self._name)
+                ),
                 **self._connection_status_placeholders(
                     self._transport_type, path,
                     via_proxy=bool(self._probe_via_proxy),
                 ),
                 **self._get_device_info_values(self._fetched_data, self._address),
+                "identity_row": _identity_row(
+                    text,
+                    (self._bridge_info or {}).get(BRIDGE_FIELD_PEER_IDENTITY, "")
+                    if self._transport_type == TRANSPORT_ESP_BRIDGE
+                    else "",
+                    self._address or "",
+                ),
                 "services": services_text,
             },
         )
+
+    def _bluetooth_adapter_field(self, address: str = "") -> dict[Any, Any]:
+        """Adapter field for direct BLE setup, or nothing.
+
+        Asked before the first connect, so the probe and its pairing run
+        through the chosen adapter. Without an address (manual entry) the
+        list has no signal strengths. With a single connectable scanner
+        there is nothing to choose.
+        """
+        # The current choice stays in the list even when it does not hear
+        # the brush right now — that is exactly the "adapter" error case,
+        # and a default missing from the options fails schema validation.
+        options = _bluetooth_adapter_options(
+            self.hass, address, self._bluetooth_adapter
+        )
+        if len(options) < 3 and self._bluetooth_adapter == BLUETOOTH_ADAPTER_AUTO:
+            return {}
+        # Wrapped in a section: a plain field label cannot be formatted, a
+        # section header stands out with its own title and icon.
+        return {
+            vol.Required(_ADAPTER_SECTION): section(
+                vol.Schema({
+                    vol.Required(
+                        CONF_BLUETOOTH_ADAPTER, default=self._bluetooth_adapter
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options,
+                            translation_key=CONF_BLUETOOTH_ADAPTER,
+                        )
+                    )
+                }),
+                {"collapsed": False},
+            )
+        }
 
     # ------------------------------------------------------------------
     # Pairing fallback (manual instructions)
@@ -3253,8 +4149,9 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
             # User clicked retry after manual pairing
             errors: dict[str, str] = {}
             try:
+                # A form submit, not a progress step: no waiting here.
                 self._fetched_data = await self._async_fetch_capabilities(
-                    self._address
+                    self._address, wait_for_wake=False
                 )
                 has_device_info = any(
                     self._fetched_data.get(k)
@@ -3268,6 +4165,8 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             except DeviceAsleepException:
                 return self.async_abort(reason="device_asleep")
+            except AdapterNotReceivingException:
+                errors["base"] = "adapter_not_receiving"
             except NotPairedException:
                 errors["base"] = "pairing_failed"
             except Exception:
@@ -3293,6 +4192,17 @@ class PhilipsSonicareConfigFlow(ConfigFlow, domain=DOMAIN):
         config_entry: ConfigEntry,
     ) -> PhilipsSonicareOptionsFlow:
         return PhilipsSonicareOptionsFlow()
+
+
+# Before pairing on a new adapter, wait this long for the brush to show up
+# there. After a disconnect the brush often stays silent for minutes until
+# its power button is pressed — pairing blindly would only time out.
+PAIR_ADVERTISEMENT_WAIT = 45  # seconds
+# Below this the target adapter receives the brush too weakly to pair
+# reliably (29./30.10.: -96 dBm timed out, -74 dBm paired in 4 s).
+PAIR_WEAK_RSSI = -90
+# _pair_error value for "no advertisement on the new adapter".
+_PAIR_NO_ADVERTISEMENT = "no_advertisement"
 
 
 def _connectable_scanner_options(
@@ -3333,21 +4243,495 @@ def _connectable_scanner_options(
 class PhilipsSonicareOptionsFlow(OptionsFlowWithReload):
     """Options flow for Philips Sonicare BLE."""
 
-    async def async_step_init(
+    # Re-pairing on a newly chosen local adapter (bonds are per adapter).
+    _pending_data: dict[str, Any] | None = None
+    _pair_task: asyncio.Task | None = None
+    _pair_error: str = ""
+    _pair_adapter_name: str = ""
+    _paired_on: str = ""
+    # A pairing attempt already ran in this dialog; BlueZ may have
+    # finished it after our timeout.
+    _pair_attempted: bool = False
+    # Set while the entry is unloaded for pairing; whoever ends the flow
+    # must bring it back.
+    _reload_pending: bool = False
+
+    def _scanner_kinds(self) -> dict[str, tuple[str, bool]]:
+        """Connectable scanners by upper-case source: (short name, is_local)."""
+        address = self.config_entry.data.get(CONF_ADDRESS) or ""
+        return {
+            str(sc["source"]).upper(): (self._short_name(sc["name"]), sc["is_local"])
+            for sc in describe_connectable_scanners(self.hass, address)
+        }
+
+    def _adapter_name(self, adapter: str) -> str:
+        if adapter == BLUETOOTH_ADAPTER_AUTO:
+            return "Chosen by Home Assistant"
+        return self._scanner_kinds().get(adapter.upper(), (adapter, False))[0]
+
+    async def _pairing_state(self, adapter: str) -> str:
+        """What switching to ``adapter`` means for pairing.
+
+        ``needed`` only for a local adapter without a bond, and only for a
+        brush that is bonded at all: one paired on another local adapter,
+        or a Condor, which always needs a bond. Otherwise the reason there
+        is nothing to do: ``auto``, ``proxy`` (pairs by itself),
+        ``already``, ``not_needed`` (readable without a bond) or
+        ``unknown`` (adapter offline, or BlueZ cannot be asked).
+        """
+        if adapter == BLUETOOTH_ADAPTER_AUTO:
+            return "auto"
+        kinds = self._scanner_kinds()
+        kind = kinds.get(adapter.upper())
+        if kind is None:
+            return "unknown"
+        if not kind[1]:
+            return "proxy"
+
+        from .dbus_pairing import async_paired_adapters, is_dbus_available
+
+        if not is_dbus_available():
+            return "unknown"
+        address = self.config_entry.data.get(CONF_ADDRESS) or ""
+        paired = await async_paired_adapters(address)
+        if paired is None:
+            return "unknown"
+        if adapter.upper() in paired:
+            return "already"
+        services = [
+            str(u).lower() for u in self.config_entry.data.get(CONF_SERVICES, [])
+        ]
+        if not paired and SVC_CONDOR.lower() not in services:
+            return "not_needed"
+        self._pair_adapter_name = kind[0]
+        self._paired_on = (
+            ", ".join(kinds.get(a, (a, True))[0] for a in paired) or "—"
+        )
+        return "needed"
+
+    @staticmethod
+    def _short_name(name: object) -> str:
+        # "hci0 (00:0A:CD:46:B2:2D)" → "hci0"; the MAC adds nothing here.
+        return str(name).split(" (")[0]
+
+    def _pair_placeholders(self) -> dict[str, str]:
+        return {
+            "adapter": self._pair_adapter_name,
+            "paired_on": self._paired_on,
+        }
+
+    async def async_step_pair_adapter(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        is_esp = (
+        """Pair the brush on the newly chosen adapter before saving."""
+        task = self._pair_task
+        if task is not None:
+            if not task.done():
+                return self.async_show_progress(
+                    step_id="pair_adapter",
+                    progress_action="pair_adapter",
+                    progress_task=task,
+                    description_placeholders=self._pair_placeholders(),
+                )
+            self._pair_error = task.result()
+            self._pair_task = None
+            return self.async_show_progress_done(
+                next_step_id="pair_adapter_finish"
+            )
+
+        if user_input is not None:
+            self._pair_task = self.hass.async_create_task(
+                _at_least(self._async_pair_on_adapter)
+            )
+            return self.async_show_progress(
+                step_id="pair_adapter",
+                progress_action="pair_adapter",
+                progress_task=self._pair_task,
+                description_placeholders=self._pair_placeholders(),
+            )
+
+        # A form without fields cannot show errors[] — the failure goes into
+        # the description as a notice instead.
+        text = await _async_text_blocks(self.hass, "options")
+        # Markdown is not parsed inside the alert's HTML block.
+        adapter_html = f"<b>{html.escape(self._pair_adapter_name)}</b>"
+        alert = ""
+        if self._pair_error == _PAIR_NO_ADVERTISEMENT:
+            alert = _alert(
+                "error",
+                text.get("error.pair_adapter_no_advertisement", "")
+                .replace("{adapter}", adapter_html)
+                .replace("{seconds}", str(PAIR_ADVERTISEMENT_WAIT)),
+            )
+        elif self._pair_error:
+            alert = _alert(
+                "error",
+                text.get("error.pair_adapter_failed", "")
+                .replace("{adapter}", adapter_html)
+                .replace("{error}", html.escape(self._pair_error)),
+            )
+        assert self._pending_data is not None
+        rssi = scanner_rssi(
+            self.hass,
+            self.config_entry.data.get(CONF_ADDRESS) or "",
+            self._pending_data[CONF_BLUETOOTH_ADAPTER],
+        )
+        if rssi is not None and rssi < PAIR_WEAK_RSSI:
+            alert += _alert(
+                "warning",
+                text.get("error.pair_adapter_weak", "")
+                .replace("{adapter}", adapter_html)
+                .replace("{rssi}", str(rssi)),
+            )
+        return self.async_show_form(
+            step_id="pair_adapter",
+            data_schema=vol.Schema({}),
+            description_placeholders={**self._pair_placeholders(), "alert": alert},
+        )
+
+    async def _async_pair_on_adapter(self) -> str:
+        """Pause the entry and pair on the chosen adapter; '' on success.
+
+        The running entry would otherwise keep (re)connecting — over the
+        old adapter, or failing over the new one — and race BlueZ's
+        Pair(). Unloading reuses the normal teardown.
+        """
+        from .dbus_pairing import PairingError, async_pair_and_trust
+
+        assert self._pending_data is not None
+        entry = self.config_entry
+        address = entry.data.get(CONF_ADDRESS) or ""
+        adapter = self._pending_data[CONF_BLUETOOTH_ADAPTER]
+        retry = self._pair_attempted
+        self._pair_attempted = True
+        # Watch from before the disconnect, so the first advertisement
+        # after it is not missed.
+        try:
+            heard, stop_watching = watch_advertisements(address, adapter)
+        except LookupError as err:
+            _LOGGER.debug(
+                "%s: cannot watch advertisements per adapter (%s); pairing "
+                "without waiting", address, err,
+            )
+            heard, stop_watching = None, None
+        self._reload_pending = True
+        try:
+            await self.hass.config_entries.async_unload(entry.entry_id)
+            if retry and await self._async_bonded_on(address, adapter):
+                # The earlier attempt timed out on our side, but BlueZ
+                # finished it later. The bond is the one we asked for —
+                # removing it as "stale" would throw away a good pairing.
+                _LOGGER.info(
+                    "%s: already paired on %s by the previous attempt",
+                    address, self._pair_adapter_name,
+                )
+                return ""
+            if heard is not None and not await self._async_wait_for_advertisement(
+                address, heard
+            ):
+                _LOGGER.warning(
+                    "%s: %s did not receive the brush within %ss",
+                    address, self._pair_adapter_name, PAIR_ADVERTISEMENT_WAIT,
+                )
+                return _PAIR_NO_ADVERTISEMENT
+            _LOGGER.info(
+                "%s: pairing on Bluetooth adapter %s (%s, %s dBm)",
+                address, self._pair_adapter_name, adapter,
+                scanner_rssi(self.hass, address, adapter),
+            )
+            await async_pair_and_trust(address, adapter)
+            await asyncio.sleep(2)  # let BlueZ key distribution settle
+            return ""
+        except PairingError as err:
+            _LOGGER.warning(
+                "%s: pairing on %s failed: %s",
+                address, self._pair_adapter_name, err,
+            )
+            return str(err)
+        except Exception as err:  # noqa: BLE001 — shown in the dialog
+            _LOGGER.exception("%s: pairing on %s failed", address, adapter)
+            return str(err) or type(err).__name__
+        finally:
+            if stop_watching is not None:
+                stop_watching()
+
+    @staticmethod
+    async def _async_bonded_on(address: str, adapter: str) -> bool:
+        from .dbus_pairing import async_paired_adapters
+
+        paired = await async_paired_adapters(address)
+        return bool(paired) and adapter.upper() in paired
+
+    async def _async_wait_for_advertisement(
+        self, address: str, heard: asyncio.Event
+    ) -> bool:
+        """Wait until the new adapter receives an advertisement of the brush."""
+        if heard.is_set():
+            return True
+        _LOGGER.debug(
+            "%s: waiting up to %ss for an advertisement on %s",
+            address, PAIR_ADVERTISEMENT_WAIT, self._pair_adapter_name,
+        )
+        try:
+            await asyncio.wait_for(heard.wait(), PAIR_ADVERTISEMENT_WAIT)
+        except TimeoutError:
+            return False
+        _LOGGER.debug(
+            "%s: advertisement received on %s", address, self._pair_adapter_name
+        )
+        return True
+
+    async def async_step_pair_adapter_finish(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if self._pair_error:
+            # Back to the form: Submit retries, closing keeps the old options.
+            # Run the entry again meanwhile (old settings) — a dialog left
+            # open or a closed browser tab must not keep it unloaded; the
+            # retry pauses it again.
+            if self._reload_pending:
+                self._reload_pending = False
+                self.hass.config_entries.async_schedule_reload(
+                    self.config_entry.entry_id
+                )
+            return await self.async_step_pair_adapter()
+        return await self._async_finish_adapter_change("paired")
+
+    async def _async_finish_adapter_change(self, pairing: str) -> FlowResult:
+        """Drop the other bonds, save, and end with what was done."""
+        assert self._pending_data is not None
+        adapter = self._pending_data[CONF_BLUETOOTH_ADAPTER]
+        dropped, failed, kept = await self._async_drop_other_bonds(adapter)
+        name = self._adapter_name(adapter)
+        rows: list[tuple[str, dict[str, str]]] = [
+            (f"pair_{pairing}", {"adapter": name}),
+        ]
+        # One row per adapter: each line starts with what it is about.
+        rows += [("drop_done", {"adapter": other}) for other in dropped]
+        rows += [("drop_failed", {"adapter": other}) for other in failed]
+        if not dropped and not failed:
+            rows.append((f"drop_{kept}", {}))
+        rows.append(("reload", {}))
+
+        text = await _async_text_blocks(self.hass, "options")
+        lines = []
+        for key, values in rows:
+            line = text.get(f"error.summary_{key}", "")
+            for placeholder, value in values.items():
+                line = line.replace("{" + placeholder + "}", value)
+            if line:
+                # Numbered: the steps ran in this order.
+                lines.append(f"{len(lines) + 1}. {line}")
+        # The outcome goes on top as a coloured box; the list below says
+        # what was done for it. Yellow when an old pairing stayed behind.
+        headline = text.get(
+            "error.headline_adapter_auto" if adapter == BLUETOOTH_ADAPTER_AUTO
+            else "error.headline_adapter", ""
+        ).replace("{adapter}", name)
+        headline = _alert("warning" if failed else "success", headline)
+
+        # The options dialog's own success page cannot carry text of ours,
+        # but its abort page can: save here and end with the checklist.
+        data = self._pending_data
+        self._pending_data = None
+        _LOGGER.info(
+            "Options saved for %s: %s",
+            self.config_entry.title,
+            ", ".join(f"{k}={v}" for k, v in sorted(data.items())),
+        )
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, options=data
+        )
+        # No create_entry, so no automatic reload either.
+        self._reload_pending = False
+        self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+        return self.async_abort(
+            reason="adapter_changed",
+            description_placeholders={
+                "headline": headline,
+                "summary": "\n".join(lines),
+            },
+        )
+
+    async def _async_drop_other_bonds(
+        self, adapter: str
+    ) -> tuple[list[str], list[str], str]:
+        """Switching to a fixed local adapter removes the other local bonds.
+
+        A fixed adapter means one bond. A bond left behind on an adapter
+        the entry no longer uses can go stale on the brush side while
+        BlueZ still reports it — switching back would then skip the
+        pairing step and fail. Removing it makes the way back pair again.
+
+        Runs only after the new adapter is paired (or already was). Not
+        for Automatic, which may use any adapter, and not for a proxy:
+        whether a brush needs a bond at all is only known from a bond
+        somewhere, so dropping every local one would hide that.
+
+        Returns (removed, failed, reason) — adapter names, and when nothing
+        was removed why: ``auto``, ``proxy``, ``unknown`` or ``none``.
+        """
+        if adapter == BLUETOOTH_ADAPTER_AUTO:
+            return [], [], "auto"
+        address = self.config_entry.data.get(CONF_ADDRESS) or ""
+        kinds = self._scanner_kinds()
+        kind = kinds.get(adapter.upper())
+        if kind is None:
+            return [], [], "unknown"
+        if not kind[1]:
+            return [], [], "proxy"
+
+        from .dbus_pairing import (
+            async_paired_adapters,
+            async_remove_device,
+            is_dbus_available,
+        )
+
+        if not is_dbus_available():
+            return [], [], "unknown"
+        paired = await async_paired_adapters(address)
+        if paired is None:
+            return [], [], "unknown"
+        others = [a for a in paired if a != adapter.upper()]
+        if not others:
+            return [], [], "none"
+        if not self._reload_pending:
+            # The running entry may be connected through one of them.
+            self._reload_pending = True
+            await self.hass.config_entries.async_unload(
+                self.config_entry.entry_id
+            )
+        removed: list[str] = []
+        failed: list[str] = []
+        for other in others:
+            other_name = kinds.get(other, (other, True))[0]
+            if await async_remove_device(address, other):
+                _LOGGER.info(
+                    "%s: removed the bond on adapter %s (now fixed to %s)",
+                    address, other, adapter,
+                )
+                removed.append(other_name)
+            else:
+                _LOGGER.warning(
+                    "%s: could not remove the bond on adapter %s", address, other
+                )
+                failed.append(other_name)
+        return removed, failed, "none"
+
+    def _save_options(self, data: dict[str, Any]) -> FlowResult:
+        # Info: which options a device runs with explains a lot of later
+        # behaviour (disabled sensors, throttling), and nothing here is
+        # sensitive enough to keep out of the log.
+        _LOGGER.info(
+            "Options saved for %s: %s",
+            self.config_entry.title,
+            ", ".join(f"{k}={v}" for k, v in sorted(data.items())),
+        )
+        if (
+            self._reload_pending
+            and getattr(self, "automatic_reload", False)
+            and data != dict(self.config_entry.options)
+        ):
+            # HA reloads by itself once it has stored the changed options.
+            self._reload_pending = False
+        # Otherwise (options unchanged, or a core without
+        # OptionsFlowWithReload) async_remove reloads: HA calls it after
+        # storing the options, so the entry comes back with the new ones.
+        return self.async_create_entry(title="", data=data)
+
+    @callback
+    def async_remove(self) -> None:
+        """Dialog closed: never leave the entry unloaded."""
+        if self._pair_task is not None and not self._pair_task.done():
+            self._pair_task.cancel()
+        if self._reload_pending:
+            self._reload_pending = False
+            self.hass.config_entries.async_schedule_reload(
+                self.config_entry.entry_id
+            )
+
+    def _is_esp(self) -> bool:
+        return (
             self.config_entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_ESP_BRIDGE
         )
 
+    def _current_options(self) -> dict[str, Any]:
+        """Stored options with defaults filled in — the base for any save."""
+        options = self.config_entry.options
+        data: dict[str, Any] = {
+            CONF_SENSOR_PRESSURE: options.get(CONF_SENSOR_PRESSURE, DEFAULT_SENSOR_PRESSURE),
+            CONF_SENSOR_TEMPERATURE: options.get(CONF_SENSOR_TEMPERATURE, DEFAULT_SENSOR_TEMPERATURE),
+            CONF_SENSOR_GYROSCOPE: options.get(CONF_SENSOR_GYROSCOPE, DEFAULT_SENSOR_GYROSCOPE),
+            CONF_WARN_COUNTERFEIT: options.get(CONF_WARN_COUNTERFEIT, DEFAULT_WARN_COUNTERFEIT),
+        }
+        if self._is_esp():
+            for key in (CONF_NOTIFY_THROTTLE, CONF_PIPELINED_READS):
+                if key in options:
+                    data[key] = options[key]
+        else:
+            data[CONF_BLUETOOTH_ADAPTER] = options.get(
+                CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO
+            )
+        return data
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Direct BLE: settings or moving the brush to another adapter.
+
+        Switching the adapter is an action with its own steps (pairing,
+        removing old bonds), not one more option — so it gets its own
+        entry. An ESP bridge entry has no adapter and goes straight to
+        the settings, and so does an entry with a single adapter to
+        choose from — unless it is already fixed to one, so the way back
+        to automatic choice stays open.
+        """
+        if (
+            self._is_esp()
+            or self.config_entry.data.get(CONF_TRANSPORT_TYPE) == TRANSPORT_MQTT_GATEWAY
+            or not self._adapter_choice_available()
+        ):
+            return await self.async_step_settings(user_input)
+        return self.async_show_menu(
+            step_id="init", menu_options=["settings", "adapter"]
+        )
+
+    def _adapter_choice_available(self) -> bool:
+        """Whether moving the brush to another adapter is possible at all.
+
+        Same rule as the adapter field during setup: "auto" plus a single
+        connectable scanner leaves nothing to choose.
+        """
+        current = self.config_entry.options.get(
+            CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO
+        )
+        if current != BLUETOOTH_ADAPTER_AUTO:
+            return True
+        options = _bluetooth_adapter_options(
+            self.hass, self.config_entry.data.get(CONF_ADDRESS) or "", current
+        )
+        return len(options) >= 3
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        is_esp = self._is_esp()
+        # The preferred adapter is a hint for Home Assistant's own choice
+        # among several scanners: only a direct connection has that choice.
+        is_direct = not is_esp and (
+            self.config_entry.data.get(CONF_TRANSPORT_TYPE)
+            != TRANSPORT_MQTT_GATEWAY
+        )
+
         if user_input is not None:
-            data = {
+            data = self._current_options()
+            data.update({
                 CONF_SENSOR_PRESSURE: user_input.get(CONF_SENSOR_PRESSURE, DEFAULT_SENSOR_PRESSURE),
                 CONF_SENSOR_TEMPERATURE: user_input.get(CONF_SENSOR_TEMPERATURE, DEFAULT_SENSOR_TEMPERATURE),
                 CONF_SENSOR_GYROSCOPE: user_input.get(CONF_SENSOR_GYROSCOPE, DEFAULT_SENSOR_GYROSCOPE),
                 CONF_WARN_COUNTERFEIT: user_input.get(CONF_WARN_COUNTERFEIT, DEFAULT_WARN_COUNTERFEIT),
-            }
-            if not is_esp:
+            })
+            if is_direct:
                 preferred = user_input.get(CONF_PREFERRED_SCANNER)
                 data[CONF_PREFERRED_SCANNER] = (
                     preferred if preferred else PREFERRED_SCANNER_AUTO
@@ -3357,15 +4741,7 @@ class PhilipsSonicareOptionsFlow(OptionsFlowWithReload):
                     data[CONF_NOTIFY_THROTTLE] = int(user_input[CONF_NOTIFY_THROTTLE])
                 if CONF_PIPELINED_READS in user_input:
                     data[CONF_PIPELINED_READS] = bool(user_input[CONF_PIPELINED_READS])
-            # Info: which options a device runs with explains a lot of later
-            # behaviour (disabled sensors, throttling), and nothing here is
-            # sensitive enough to keep out of the log.
-            _LOGGER.info(
-                "Options saved for %s: %s",
-                self.config_entry.title,
-                ", ".join(f"{k}={v}" for k, v in sorted(data.items())),
-            )
-            return self.async_create_entry(title="", data=data)
+            return self._save_options(data)
 
         options = self.config_entry.options
         schema_fields: dict = {}
@@ -3386,7 +4762,7 @@ class PhilipsSonicareOptionsFlow(OptionsFlowWithReload):
                 default=options.get(CONF_WARN_COUNTERFEIT, DEFAULT_WARN_COUNTERFEIT),
             )] = bool
 
-        if not is_esp:
+        if is_direct:
             selected = options.get(CONF_PREFERRED_SCANNER, PREFERRED_SCANNER_AUTO)
             schema_fields[vol.Required(
                 CONF_PREFERRED_SCANNER, default=selected,
@@ -3409,10 +4785,50 @@ class PhilipsSonicareOptionsFlow(OptionsFlowWithReload):
             )] = bool
 
         _LOGGER.debug(
-            "Options flow: showing init for %s (esp bridge: %s)",
+            "Options flow: showing settings for %s (esp bridge: %s)",
             self.config_entry.title, is_esp,
         )
         return self.async_show_form(
-            step_id="init",
+            step_id="settings",
             data_schema=vol.Schema(schema_fields),
+        )
+
+    async def async_step_adapter(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Move the brush to another Bluetooth adapter (direct BLE only)."""
+        current = self.config_entry.options.get(
+            CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO
+        )
+        if user_input is not None:
+            adapter = user_input.get(CONF_BLUETOOTH_ADAPTER, BLUETOOTH_ADAPTER_AUTO)
+            data = {**self._current_options(), CONF_BLUETOOTH_ADAPTER: adapter}
+            # Same adapter again: nothing to pair or remove.
+            if adapter == current:
+                return self._save_options(data)
+            state = await self._pairing_state(adapter)
+            self._pending_data = data
+            if state == "needed":
+                self._pair_error = ""
+                self._pair_attempted = False
+                return await self.async_step_pair_adapter()
+            return await self._async_finish_adapter_change(state)
+
+        _LOGGER.debug(
+            "Options flow: showing adapter for %s", self.config_entry.title
+        )
+        return self.async_show_form(
+            step_id="adapter",
+            data_schema=vol.Schema({
+                vol.Required(CONF_BLUETOOTH_ADAPTER, default=current): SelectSelector(
+                    SelectSelectorConfig(
+                        options=_bluetooth_adapter_options(
+                            self.hass,
+                            self.config_entry.data.get(CONF_ADDRESS) or "",
+                            current,
+                        ),
+                        translation_key=CONF_BLUETOOTH_ADAPTER,
+                    )
+                ),
+            }),
         )
