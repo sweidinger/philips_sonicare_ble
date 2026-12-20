@@ -521,6 +521,7 @@ For gateway authors, [docs/MQTT_GATEWAY.md](docs/MQTT_GATEWAY.md) describes the 
 | Notify Throttle | 500ms | Minimum interval between BLE notification updates (ESP Bridge only, 100-5000ms). |
 | Pipelined GATT reads | Enabled | Send poll reads to the ESP bridge as one concurrent batch (ESP Bridge only, needs bridge firmware ≥ 1.7.0 — older bridges always read sequentially). Takes effect immediately, no reload. |
 | Bluetooth adapter | Chosen by Home Assistant | The adapter or Bluetooth proxy the brush connects through (Direct Bluetooth only). Changed via **Change Bluetooth adapter**, see [below](#bluetooth-adapter). |
+| Preferred Bluetooth adapter | Automatic | Direct Bluetooth only, and only while **Bluetooth adapter** is left to Home Assistant. The adapter a connection should go through, e.g. the proxy closest to the bathroom. When the brush wakes, the connect waits up to 3 s for this adapter to report it, so Home Assistant's RSSI ranking can pick it; every other adapter stays a fallback. If a link cannot be encrypted through an adapter, that adapter is set aside for 10 minutes and the integration reconnects through another one straight away. |
 | Warn about counterfeit brush heads | Enabled | Raise a repair warning if no valid brush head NFC serial is read after 30 seconds of brushing. |
 
 ### Bluetooth adapter
@@ -533,6 +534,12 @@ For Direct Bluetooth entries only. When Home Assistant has more than one Bluetoo
 To move a brush to another adapter, open the entry's options and choose **Change Bluetooth adapter**. If the new adapter needs a pairing first, that follows in the next step; pairings on the other local adapters are removed afterwards. With a single adapter and automatic choice there is nothing to choose, and the options open the settings directly.
 
 The diagnostic sensors **Adapter selection** and **Adapter** show the current setting and the adapter carrying the link.
+
+### Pairing event
+
+| Event | When | Data |
+| :--- | :--- | :--- |
+| `philips_sonicare_ble_pairing_needed` | A direct connection could not be encrypted through an adapter. Fired after 5 s while the encryption probe still hangs (an Android-based proxy does this while its pairing dialog waits for a tap), or when the probe gives up. | `entry_id`, `address`, `adapter`, `source` (adapter MAC), `reason` (`timeout`, `insufficient_encryption`, `other`), `error` |
 
 ---
 

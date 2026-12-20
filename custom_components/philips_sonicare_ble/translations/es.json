@@ -209,7 +209,8 @@
           "sensor_gyroscope": "Activar giroscopio",
           "notify_throttle_ms": "Limitación de notificaciones (ms)",
           "pipelined_reads": "Lecturas GATT en lote",
-          "warn_counterfeit_brushhead": "Avisar de cabezales falsificados"
+          "warn_counterfeit_brushhead": "Avisar de cabezales falsificados",
+          "preferred_scanner": "Adaptador Bluetooth preferido"
         },
         "data_description": {
           "sensor_pressure": "Transmite los datos de presión durante las sesiones de cepillado.",
@@ -217,7 +218,8 @@
           "sensor_gyroscope": "Transmite datos de movimiento de 6 ejes durante las sesiones de cepillado. Requiere mucho ancho de banda: en general funciona bien en un ESP32 completo, pero puede provocar cortes en placas más pequeñas, como el ESP32-C3. Solo disponible en modelos con sensor de movimiento integrado.",
           "notify_throttle_ms": "Intervalo mínimo entre los eventos de notificación BLE que reenvía el puente ESP. Los valores más bajos ofrecen actualizaciones más rápidas, pero pueden sobrecargar el ESP.",
           "pipelined_reads": "Envía las lecturas de sondeo al puente ESP como un único lote simultáneo en lugar de una a una. Requiere el firmware del puente 1.7.0 o posterior (los puentes más antiguos siempre se leen de forma secuencial). Desactívalo solo si ves errores de lectura tras actualizar el puente.",
-          "warn_counterfeit_brushhead": "Avisa si no se detecta un número de serie NFC válido del cabezal tras 30 segundos de cepillado."
+          "warn_counterfeit_brushhead": "Avisa si no se detecta un número de serie NFC válido del cabezal tras 30 segundos de cepillado.",
+          "preferred_scanner": "Solo se usa mientras el adaptador Bluetooth esté en la elección de Home Assistant. Adaptador por el que debe pasar la conexión cuando recibe el cepillo, por ejemplo el proxy más cercano al baño. Cuando el cepillo se despierta, la conexión espera hasta 3 segundos a que este adaptador lo detecte; los demás adaptadores quedan como alternativa. Con «Automático», Home Assistant elige la señal más fuerte."
         }
       },
       "adapter": {
@@ -570,6 +572,11 @@
     "bluetooth_adapter": {
       "options": {
         "auto": "Elegido por Home Assistant"
+      }
+    },
+    "preferred_scanner": {
+      "options": {
+        "auto": "Automático (señal más fuerte)"
       }
     }
   }

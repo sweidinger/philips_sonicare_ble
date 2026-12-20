@@ -887,5 +887,11 @@ DEFAULT_WARN_COUNTERFEIT = True
 # fails when it does not receive the brush. "auto" leaves the choice to HA.
 CONF_BLUETOOTH_ADAPTER = "bluetooth_adapter"
 BLUETOOTH_ADAPTER_AUTO = "auto"
+
+# Direct BLE only, and only while no fixed adapter is set above: the scanner
+# (by source MAC) a connect should go through when it hears the brush, with
+# every other scanner as a fallback. "auto" leaves the choice to Home
+# Assistant's RSSI ranking.
+CONF_PREFERRED_SCANNER = "preferred_scanner"
 # Seconds of active brushing before a missing/invalid serial raises an alert
 COUNTERFEIT_DETECTION_DELAY = 30

@@ -35,6 +35,11 @@ from .transport import (
     SonicareTransport,
     register_advertisements,
 )
+from .connection_paths import (
+    PREFERRED_SCANNER_AUTO,
+    ConnectionPathPolicy,
+    penalize_source,
+)
 from .exceptions import ProxyEncryptionError, TransportError
 from .condor_adapter import resolve_brushing_mode
 from .helpers import async_get_own_device
@@ -42,6 +47,7 @@ from .session_history import SessionHistory, async_remove_history, compact
 from .const import (
     BLUETOOTH_ADAPTER_AUTO,
     CONF_BLUETOOTH_ADAPTER,
+    CONF_PREFERRED_SCANNER,
     DOMAIN,
     SVC_CONDOR,
     SVC_BRUSHHEAD,
@@ -346,6 +352,17 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Consecutive failures to encrypt a Condor link through a stock
         # Bluetooth proxy (#52) — raises the repair issue.
         self._proxy_encrypt_failures = 0
+        # Direct BLE: the scanner a connect should go through, and the ones
+        # a link could not be encrypted through. Lives on the transport,
+        # which is where the connect happens.
+        self._path_policy = ConnectionPathPolicy(
+            entry.options.get(CONF_PREFERRED_SCANNER, PREFERRED_SCANNER_AUTO)
+        )
+        if isinstance(transport, BleakTransport):
+            transport.path_policy = self._path_policy
+        # Set when the SMP probe ran out of time on the current link: the
+        # link was never encrypted, so nothing that follows will work on it.
+        self._smp_failed = False
         self._unsub_adv_debug = None
         self._dbus_bus: MessageBus | None = None
         self._counterfeit_timer_task: asyncio.Task | None = None
@@ -2483,6 +2500,9 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if sub_count == 0:
                         raise TransportError("No notifications could be subscribed")
                     self._live_setup_done = True
+                    if (source := getattr(self.transport, "connected_source", None)):
+                        # Carried a working link: nothing to hold against it.
+                        self._path_policy.forgive(source)
                     if self.data is None:
                         self.data = {}
                     self.data.pop("_connecting", None)
@@ -2539,6 +2559,11 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                     if self._use_condor:
                         self._protocol.invalidate_session()
+                    # Which scanner carried the link that just failed - read
+                    # before the disconnect, which forgets it.
+                    failed_source = getattr(
+                        self.transport, "connected_source", None
+                    )
                     try:
                         await self.transport.disconnect()
                     except Exception:
@@ -2549,6 +2574,16 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # minutes at most, and after a lost bond the proxy
                         # drops its key, so the next attempt pairs afresh.
                         self._count_proxy_encryption_failure()
+
+                    if (
+                        not self._is_gateway
+                        and failed_source
+                        and not self._has_fixed_adapter()
+                        and self._is_link_auth_failure(err)
+                        and await self._reconnect_elsewhere(failed_source)
+                    ):
+                        # Connected through another scanner - set it up.
+                        continue
 
                     if not self._is_gateway:
                         # Direct BLE: quick retries, then wait for ADV
@@ -2646,6 +2681,130 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     await self._protocol.unsubscribe_all()
                 _LOGGER.info("%s: live connection ended", self.address)
+
+    # A link that could not be encrypted through one scanner is retried
+    # through another at most this often per failure, and each try waits
+    # this long for another scanner to report the brush.
+    MAX_PATH_FALLBACKS = 3
+    PATH_FALLBACK_WAIT = 4.0
+
+    def _has_fixed_adapter(self) -> bool:
+        """Whether the entry is bound to one adapter, leaving no other path."""
+        fixed = self.entry.options.get(CONF_BLUETOOTH_ADAPTER)
+        return bool(fixed) and fixed != BLUETOOTH_ADAPTER_AUTO
+
+    def _is_link_auth_failure(self, err: Exception) -> bool:
+        """Whether a setup failed because the link was never encrypted.
+
+        Either the SMP probe ran out of time, or the link stayed up but no
+        notification could be subscribed - which on a bonded handle means
+        the same thing. Both are properties of the scanner the link went
+        through, not of the brush: the bond lives in that scanner, so
+        another scanner may well get through.
+        """
+        if self._smp_failed:
+            return True
+        return isinstance(err, TransportError) and (
+            "no notifications could be subscribed" in str(err).lower()
+        )
+
+    async def _reconnect_elsewhere(self, failed_source: str) -> bool:
+        """Reconnect at once through a scanner other than *failed_source*.
+
+        Home Assistant does not hold a connect that succeeded against the
+        scanner it went through, even when the link could then not be
+        encrypted, so left alone it would route the next try the same way.
+        The scanner is set aside for a while and counted as a failure in
+        HA's ranking, and the connect goes out straight away instead of
+        waiting for the next advertisement - the brush is in somebody's
+        hand right now, and the session is what we are here for.
+
+        Returns True when a link through another scanner is up.
+        """
+        policy = self._path_policy
+        policy.avoid(failed_source)
+        penalize_source(self.hass, failed_source, self.address)
+        _LOGGER.info(
+            "%s: link through %s could not be encrypted — trying another "
+            "adapter", self.address, failed_source,
+        )
+        loop = asyncio.get_running_loop()
+        for attempt in range(1, self.MAX_PATH_FALLBACKS + 1):
+            deadline = loop.time() + self.PATH_FALLBACK_WAIT
+            while not policy.has_alternative(self.hass, self.address):
+                if loop.time() >= deadline:
+                    _LOGGER.debug(
+                        "%s: no other adapter hears the device — falling "
+                        "back to the usual retry", self.address,
+                    )
+                    return False
+                await asyncio.sleep(0.25)
+            try:
+                await self.transport.connect()
+            except Exception as err:  # noqa: BLE001 - try the next one
+                _LOGGER.debug(
+                    "%s: fallback connect %d/%d failed: %s",
+                    self.address, attempt, self.MAX_PATH_FALLBACKS, err,
+                )
+                continue
+            source = getattr(self.transport, "connected_source", None)
+            if source in policy.avoided():
+                # HA routed it the same way after all. Count it again, so
+                # the ranking tips further, and go round.
+                _LOGGER.debug(
+                    "%s: fallback connect %d/%d went through %s again",
+                    self.address, attempt, self.MAX_PATH_FALLBACKS, source,
+                )
+                penalize_source(self.hass, source, self.address)
+                try:
+                    await self.transport.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            _LOGGER.info(
+                "%s: reconnected via %s after %s could not encrypt",
+                self.address, source or "?", failed_source,
+            )
+            # The disconnect above left its nudge in the wake event; the
+            # link it was about is gone and the new one needs no wake.
+            self._consume_wake()
+            return True
+        return False
+
+    # Fired when a link could not be encrypted, naming the adapter it went
+    # through. On an Android-based proxy this is the moment the system shows
+    # its pairing dialog, which nobody sees unless they stand at the panel.
+    EVENT_PAIRING_NEEDED = "philips_sonicare_ble_pairing_needed"
+    # Seconds a probe read may hang before the pairing event goes out.
+    SMP_SLOW_NOTICE = 5.0
+
+    def _fire_pairing_needed(self, error: str) -> None:
+        """Announce that the link through the current adapter is not encrypted.
+
+        ``reason`` separates the two ways this shows: ``timeout`` - the
+        adapter never answered, which is what an Android proxy does while
+        its pairing dialog waits for a tap - and ``insufficient_encryption``
+        - the adapter answered but holds no bond with the brush.
+        """
+        if getattr(self, "hass", None) is None:
+            return
+        lowered = (error or "").lower()
+        if "insufficient" in lowered and (
+            "encryption" in lowered or "authentication" in lowered
+        ):
+            reason = "insufficient_encryption"
+        elif any(t in lowered for t in ("timeout", "no response", "no answer")):
+            reason = "timeout"
+        else:
+            reason = "other"
+        self.hass.bus.async_fire(self.EVENT_PAIRING_NEEDED, {
+            "entry_id": self.entry.entry_id,
+            "address": self.address,
+            "adapter": getattr(self.transport, "connection_path", None),
+            "source": getattr(self.transport, "connected_source", None),
+            "reason": reason,
+            "error": error,
+        })
 
     def _update_bridge_device_version(self) -> None:
         """Update sw_version on the ESP bridge sub-device."""
@@ -3074,6 +3233,7 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hang setup; if we time out we proceed anyway (the ``_setup``
         path's existing per-char failures still apply).
         """
+        self._smp_failed = False
         if not self.transport.is_connected:
             return
         loop = asyncio.get_running_loop()
@@ -3081,6 +3241,30 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         deadline = t0 + 3.0
         poll_interval = 0.2
         attempt = 0
+        # A probe read that hangs is an adapter waiting on something - on an
+        # Android proxy, its pairing dialog. Say so while the dialog is still
+        # up, not only once the read gives up half a minute later.
+        announced = False
+
+        def _announce_slow() -> None:
+            nonlocal announced
+            announced = True
+            self._fire_pairing_needed(
+                f"no answer within {self.SMP_SLOW_NOTICE:.0f} s"
+            )
+
+        slow_notice = loop.call_later(self.SMP_SLOW_NOTICE, _announce_slow)
+        try:
+            await self._probe_loop(loop, t0, deadline, poll_interval, attempt,
+                                   lambda: announced)
+        finally:
+            slow_notice.cancel()
+
+    async def _probe_loop(
+        self, loop, t0: float, deadline: float, poll_interval: float,
+        attempt: int, already_announced: Callable[[], bool],
+    ) -> None:
+        """The polling half of :meth:`_eager_smp_probe`."""
         while True:
             attempt += 1
             if not self.transport.is_connected:
@@ -3110,6 +3294,9 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "subscribes may fail",
                     self.address, attempt, err_text,
                 )
+                self._smp_failed = True
+                if not already_announced():
+                    self._fire_pairing_needed(err_text)
                 return
             await asyncio.sleep(poll_interval)
 
@@ -3140,6 +3327,8 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         subset. Returns the count of successful subscriptions so the
         caller can fail the session if the device answered nothing.
         """
+        # Only this link's probe may say it was never encrypted.
+        self._smp_failed = False
         if self._scanner_needs_eager_smp():
             _LOGGER.info(
                 "%s: stock bluetooth_proxy detected — polling SMP probe "
@@ -3167,6 +3356,17 @@ class PhilipsSonicareCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else self._live_chars
         )
         results = await self._protocol.read_chars(read_chars)
+
+        if self._smp_failed and not any(v is not None for v in results.values()):
+            # The probe could not encrypt the link and not a single read came
+            # back: this link is no use, however many subscriptions the
+            # adapter goes on to accept. Seen on 2026-10-08 through an ESP32
+            # proxy without a bond - every read answered "Insufficient
+            # encryption", yet ten subscribes reported success and the setup
+            # carried on with a dead link instead of trying another adapter.
+            raise TransportError(
+                "Link could not be encrypted - nothing was readable"
+            )
 
         if any(v is not None for v in results.values()):
             new_data = self._process_results(results)

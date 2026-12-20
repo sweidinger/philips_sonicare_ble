@@ -37,6 +37,7 @@ from homeassistant.helpers.event import async_track_time_interval
 
 from packaging.version import Version
 
+from .connection_paths import ConnectionPathPolicy
 from .const import (
     BRIDGE_FIELD_IDENTITY_ADDRESS,
     BRIDGE_FIELD_PEER_IDENTITY,
@@ -723,6 +724,9 @@ class BleakTransport(SonicareTransport):
         self._last_read_errors: dict[str, str] = {}
         self._connection_path: str | None = None
         self._connected_scanner = None
+        # Which scanner a connect should prefer, and which ones to keep
+        # away from. Set by the coordinator from the entry's options.
+        self.path_policy = ConnectionPathPolicy()
         # True when the client was handed in rather than opened here. The
         # lender closes it, so disconnect() must let go without closing.
         self._borrowed = False
@@ -748,6 +752,13 @@ class BleakTransport(SonicareTransport):
     @property
     def is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected
+
+    @property
+    def connected_source(self) -> str | None:
+        """Source (MAC) of the scanner carrying the current link."""
+        if self._connected_scanner is None:
+            return None
+        return getattr(self._connected_scanner, "source", None)
 
     @property
     def connection_path(self) -> str | None:
@@ -806,6 +817,14 @@ class BleakTransport(SonicareTransport):
             # A second establish would orphan the live client, whose
             # disconnect callback could later clear the new one.
             return
+        fixed = self._bluetooth_adapter()
+        if not fixed or fixed == BLUETOOTH_ADAPTER_AUTO:
+            # Give the preferred scanner its moment before HA ranks the
+            # paths: it can only win if it has reported the brush by then.
+            # A fixed adapter leaves nothing to rank.
+            await self.path_policy.wait_for_preferred(
+                self._hass, self._address
+            )
         device = self._connect_device()
         if device is None:
             raise TransportError(f"Device {self._address} not in range")

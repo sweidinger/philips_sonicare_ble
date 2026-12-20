@@ -209,7 +209,8 @@
           "sensor_gyroscope": "Activer le capteur gyroscopique",
           "notify_throttle_ms": "Limitation des notifications (ms)",
           "pipelined_reads": "Lectures GATT groupées",
-          "warn_counterfeit_brushhead": "Avertir en cas de tête de brosse contrefaite"
+          "warn_counterfeit_brushhead": "Avertir en cas de tête de brosse contrefaite",
+          "preferred_scanner": "Adaptateur Bluetooth préféré"
         },
         "data_description": {
           "sensor_pressure": "Transmettre les données de pression pendant les séances de brossage.",
@@ -217,7 +218,8 @@
           "sensor_gyroscope": "Transmettre les données de mouvement sur 6 axes pendant les séances de brossage. Débit élevé — généralement sans problème sur un ESP32 complet, mais peut provoquer des coupures sur des cartes plus petites comme l'ESP32-C3. Disponible uniquement sur les modèles équipés d'un capteur de mouvement.",
           "notify_throttle_ms": "Intervalle minimal entre les notifications BLE transmises par le pont ESP. Des valeurs plus basses donnent des mises à jour plus rapides, mais peuvent surcharger l'ESP.",
           "pipelined_reads": "Envoyer les lectures périodiques au pont ESP en un seul lot simultané plutôt qu'une par une. Nécessite le firmware de pont 1.7.0 ou plus récent (les ponts plus anciens sont toujours lus séquentiellement). Ne désactivez cette option que si des erreurs de lecture apparaissent après une mise à jour du pont.",
-          "warn_counterfeit_brushhead": "Avertir si aucun numéro de série NFC valide de la tête de brosse n'est détecté après 30 secondes de brossage."
+          "warn_counterfeit_brushhead": "Avertir si aucun numéro de série NFC valide de la tête de brosse n'est détecté après 30 secondes de brossage.",
+          "preferred_scanner": "Utilisé seulement tant que l'adaptateur Bluetooth est laissé au choix de Home Assistant. Adaptateur par lequel la connexion doit passer lorsqu'il reçoit la brosse, par exemple le proxy le plus proche de la salle de bain. Au réveil de la brosse, la connexion attend jusqu'à 3 secondes que cet adaptateur la signale ; les autres adaptateurs restent une solution de repli. « Automatique » laisse Home Assistant choisir le signal le plus fort."
         }
       },
       "adapter": {
@@ -570,6 +572,11 @@
     "bluetooth_adapter": {
       "options": {
         "auto": "Choisi par Home Assistant"
+      }
+    },
+    "preferred_scanner": {
+      "options": {
+        "auto": "Automatique (signal le plus fort)"
       }
     }
   }
